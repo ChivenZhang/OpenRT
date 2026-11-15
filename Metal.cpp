@@ -481,18 +481,18 @@ struct mt_buffer_native_t
     void* mapped = nullptr;
     size_t mappedOffset = 0;
     size_t mappedSize = 0;
-    uint32_t bindless = 0;
+    uint32_t bindlessBuffer = 0;
 
     mt_buffer_native_t() = default;
     mt_buffer_native_t(const mt_buffer_native_t&) = delete;
     mt_buffer_native_t& operator=(const mt_buffer_native_t&) = delete;
     mt_buffer_native_t(mt_buffer_native_t&& other) noexcept
         : handle(other.handle), state(other.state), mapped(other.mapped),
-          mappedOffset(other.mappedOffset), mappedSize(other.mappedSize), bindless(other.bindless)
+          mappedOffset(other.mappedOffset), mappedSize(other.mappedSize), bindlessBuffer(other.bindlessBuffer)
     {
         other.handle = nullptr;
         other.mapped = nullptr;
-        other.bindless = 0;
+        other.bindlessBuffer = 0;
     }
     mt_buffer_native_t& operator=(mt_buffer_native_t&& other) noexcept
     {
@@ -504,10 +504,10 @@ struct mt_buffer_native_t
             mapped = other.mapped;
             mappedOffset = other.mappedOffset;
             mappedSize = other.mappedSize;
-            bindless = other.bindless;
+            bindlessBuffer = other.bindlessBuffer;
             other.handle = nullptr;
             other.mapped = nullptr;
-            other.bindless = 0;
+            other.bindlessBuffer = 0;
         }
         return *this;
     }
@@ -567,17 +567,17 @@ struct mt_texture_view_native_t
     MTL::Texture* handle = nullptr;
     mt_texture_native_t* texture = nullptr;
     uint64_t gpuID = 0;
-    uint32_t bindless = 0;
+    uint32_t bindlessTexture = 0;
 
     mt_texture_view_native_t() = default;
     mt_texture_view_native_t(const mt_texture_view_native_t&) = delete;
     mt_texture_view_native_t& operator=(const mt_texture_view_native_t&) = delete;
     mt_texture_view_native_t(mt_texture_view_native_t&& other) noexcept
-        : handle(other.handle), texture(other.texture), gpuID(other.gpuID), bindless(other.bindless)
+        : handle(other.handle), texture(other.texture), gpuID(other.gpuID), bindlessTexture(other.bindlessTexture)
     {
         other.handle = nullptr;
         other.gpuID = 0;
-        other.bindless = 0;
+        other.bindlessTexture = 0;
     }
     mt_texture_view_native_t& operator=(mt_texture_view_native_t&& other) noexcept
     {
@@ -587,10 +587,10 @@ struct mt_texture_view_native_t
             handle = other.handle;
             texture = other.texture;
             gpuID = other.gpuID;
-            bindless = other.bindless;
+            bindlessTexture = other.bindlessTexture;
             other.handle = nullptr;
             other.gpuID = 0;
-            other.bindless = 0;
+            other.bindlessTexture = 0;
         }
         return *this;
     }
@@ -721,7 +721,7 @@ struct mt_native_t
     std::map<uint32_t, mt_pass_compute_native_t> computePasses;
     std::map<uint32_t, mt_pass_transfer_native_t> transferPasses;
     std::vector<MTL::Texture*> bindlessTextures;
-    std::vector<uint32_t> bindlessFree;
+    std::vector<uint32_t> bindlessTextureFree;
     std::vector<MTL::Buffer*> bindlessBuffers;
     std::vector<uint32_t> bindlessBufferFree;
 
@@ -1028,6 +1028,18 @@ static void mt_apply_push()
         metal.computeEncoder->setBytes(metal.pushData, metal.pushLength, 16);
 }
 
+static void mt_use_bindless_textures()
+{
+    for (MTL::Texture* texture : metal.bindlessTextures)
+    {
+        if (!texture) continue;
+        if (metal.renderEncoder)
+            metal.renderEncoder->useResource(texture, MTL::ResourceUsageRead, MTL::RenderStageFragment);
+        if (metal.computeEncoder)
+            metal.computeEncoder->useResource(texture, MTL::ResourceUsageRead);
+    }
+}
+
 static void mt_use_bindless_buffers()
 {
     MTL::ResourceUsage usage = MTL::ResourceUsageRead | MTL::ResourceUsageWrite;
@@ -1050,14 +1062,7 @@ static void mt_flush_descriptors()
     auto* group = metal.currentBindingGroup;
     if (!group || !group->layout)
     {
-        for (MTL::Texture* texture : metal.bindlessTextures)
-        {
-            if (!texture) continue;
-            if (metal.renderEncoder)
-                metal.renderEncoder->useResource(texture, MTL::ResourceUsageRead, MTL::RenderStageFragment);
-            if (metal.computeEncoder)
-                metal.computeEncoder->useResource(texture, MTL::ResourceUsageRead);
-        }
+        mt_use_bindless_textures();
         mt_use_bindless_buffers();
         return;
     }
@@ -1117,14 +1122,7 @@ static void mt_flush_descriptors()
                 metal.computeEncoder->setSamplerState(samp->handle, bind.binding);
         }
     }
-    for (MTL::Texture* texture : metal.bindlessTextures)
-    {
-        if (!texture) continue;
-        if (metal.renderEncoder)
-            metal.renderEncoder->useResource(texture, MTL::ResourceUsageRead, MTL::RenderStageFragment);
-        if (metal.computeEncoder)
-            metal.computeEncoder->useResource(texture, MTL::ResourceUsageRead);
-    }
+    mt_use_bindless_textures();
     mt_use_bindless_buffers();
 }
 
@@ -1285,7 +1283,7 @@ void mt_unload_library()
     metal.buffers.clear();
     metal.textureViews.clear();
     metal.bindlessTextures.clear();
-    metal.bindlessFree.clear();
+    metal.bindlessTextureFree.clear();
     metal.bindlessBuffers.clear();
     metal.bindlessBufferFree.clear();
     for (auto& item : metal.textures)
@@ -1442,7 +1440,7 @@ rt_buffer_t mt_create_buffer(rt_buffer_info_t const& info)
             metal.bindlessBuffers.push_back(nullptr);
         }
         metal.bindlessBuffers[index] = native.handle;
-        native.bindless = index;
+        native.bindlessBuffer = index;
         result.bindless = native.handle->gpuAddress();
     }
     return result;
@@ -1452,12 +1450,12 @@ void mt_destroy_buffer(rt_buffer_t& buffer)
 {
     if (auto* native = mt_buffer_native(buffer))
     {
-        if (native->bindless)
+        if (native->bindlessBuffer)
         {
-            if (native->bindless < metal.bindlessBuffers.size())
-                metal.bindlessBuffers[native->bindless] = nullptr;
-            metal.bindlessBufferFree.push_back(native->bindless);
-            native->bindless = 0;
+            if (native->bindlessBuffer < metal.bindlessBuffers.size())
+                metal.bindlessBuffers[native->bindlessBuffer] = nullptr;
+            metal.bindlessBufferFree.push_back(native->bindlessBuffer);
+            native->bindlessBuffer = 0;
         }
         metal.buffers.erase(buffer.handle);
     }
@@ -1496,10 +1494,10 @@ static uint32_t mt_alloc_bindless_texture_view(MTL::Texture* texture)
     if (metal.bindlessTextures.empty())
         metal.bindlessTextures.push_back(nullptr);
     uint32_t index;
-    if (!metal.bindlessFree.empty())
+    if (!metal.bindlessTextureFree.empty())
     {
-        index = metal.bindlessFree.back();
-        metal.bindlessFree.pop_back();
+        index = metal.bindlessTextureFree.back();
+        metal.bindlessTextureFree.pop_back();
     }
     else
     {
@@ -1512,11 +1510,11 @@ static uint32_t mt_alloc_bindless_texture_view(MTL::Texture* texture)
 
 static void mt_release_bindless_texture_view(mt_texture_view_native_t& native)
 {
-    if (!native.bindless) return;
-    if (native.bindless < metal.bindlessTextures.size())
-        metal.bindlessTextures[native.bindless] = nullptr;
-    metal.bindlessFree.push_back(native.bindless);
-    native.bindless = 0;
+    if (!native.bindlessTexture) return;
+    if (native.bindlessTexture < metal.bindlessTextures.size())
+        metal.bindlessTextures[native.bindlessTexture] = nullptr;
+    metal.bindlessTextureFree.push_back(native.bindlessTexture);
+    native.bindlessTexture = 0;
     native.gpuID = 0;
 }
 
@@ -1715,7 +1713,7 @@ rt_texture_view_t mt_create_texture_view(rt_texture_t& texture, rt_texture_view_
     result.native = &native;
     if (usages & RT_TEXTURE_USAGE_TEXTURE_BINDLESS)
     {
-        native.bindless = mt_alloc_bindless_texture_view(view);
+        native.bindlessTexture = mt_alloc_bindless_texture_view(view);
         native.gpuID = view->gpuResourceID()._impl;
         result.bindless = native.gpuID;
     }

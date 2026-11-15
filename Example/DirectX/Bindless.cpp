@@ -74,7 +74,7 @@ static constexpr auto FS = R"(
     {
         uint4 handles;
     };
-    Texture2D bindlessTextures[16] : register(t0, space1);
+    Texture2D bindlessTextures[16] : register(t2, space1);
     SamplerState samp : register(s1);
 
     cbuffer Push : register(b16)

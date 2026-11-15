@@ -517,7 +517,7 @@ struct dx_buffer_native_t
     void* mapped = nullptr;
     size_t mappedOffset = 0;
     size_t mappedSize = 0;
-    uint32_t bindless = 0;
+    uint32_t bindlessBuffer = 0;
 };
 
 struct dx_texture_native_t
@@ -538,7 +538,7 @@ struct dx_texture_view_native_t
 {
     D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
     dx_texture_native_t* texture = nullptr;
-    uint32_t bindless = 0;
+    uint32_t bindlessTexture = 0;
 };
 
 struct dx_sampler_native_t
@@ -553,7 +553,7 @@ struct dx_layout_native_t
     uint32_t bindings[RT_MAX_BINDING_HANDLE_NUM] = {};
     uint32_t entryIndex[RT_MAX_BINDING_HANDLE_NUM] = {};
     uint32_t count = 0;
-    uint32_t bindlessRoot = 0;
+    uint32_t bindlessTextureRoot = 0;
     uint32_t bindlessBufferRoot = 0;
 };
 
@@ -575,7 +575,7 @@ struct dx_module_native_t
     dx_binding_kind_t kinds[RT_MAX_BINDING_HANDLE_NUM] = {};
     uint32_t descriptorBindings[RT_MAX_BINDING_HANDLE_NUM] = {};
     uint32_t descriptorCount = 0;
-    uint32_t bindlessRoot = 0;
+    uint32_t bindlessTextureRoot = 0;
     uint32_t bindlessBufferRoot = 0;
 };
 
@@ -629,8 +629,8 @@ struct dx_native_t
     uint64_t fenceValue = 0;
     uint32_t rtvSize = 0, dsvSize = 0, srvSize = 0, samplerSize = 0;
     uint32_t srvCursor = 0, samplerCursor = 0;
-    uint32_t bindlessCursor = 0;
-    std::vector<uint32_t> bindlessFree;
+    uint32_t bindlessTextureCursor = 0;
+    std::vector<uint32_t> bindlessTextureFree;
     uint32_t bindlessBufferCursor = 1;
     std::vector<uint32_t> bindlessBufferFree;
     std::vector<dx_staging_t> pendingStaging;
@@ -780,7 +780,7 @@ static void dx_destroy_module_native(uint32_t handle, void*& native)
 }
 
 static constexpr uint32_t DX_DYNAMIC_SRV_COUNT = 2048;
-static constexpr uint32_t DX_BINDLESS_SRV_CAPACITY = 65536;
+static constexpr uint32_t DX_BINDLESS_TEXTURE_CAPACITY = 65536;
 static constexpr uint32_t DX_BINDLESS_BUFFER_CAPACITY = 65536;
 static constexpr uint32_t DX_DYNAMIC_SAMPLER_COUNT = 256;
 
@@ -793,27 +793,27 @@ static D3D12_CPU_DESCRIPTOR_HANDLE dx_srv_cpu_index(uint32_t index)
 
 static uint32_t dx_alloc_bindless_texture_view()
 {
-    if (!direct.bindlessFree.empty())
+    if (!direct.bindlessTextureFree.empty())
     {
-        uint32_t index = direct.bindlessFree.back();
-        direct.bindlessFree.pop_back();
+        uint32_t index = direct.bindlessTextureFree.back();
+        direct.bindlessTextureFree.pop_back();
         return index;
     }
-    if (direct.bindlessCursor < DX_DYNAMIC_SRV_COUNT)
-        direct.bindlessCursor = DX_DYNAMIC_SRV_COUNT;
-    if (direct.bindlessCursor >= DX_BINDLESS_SRV_CAPACITY)
+    if (direct.bindlessTextureCursor < DX_DYNAMIC_SRV_COUNT)
+        direct.bindlessTextureCursor = DX_DYNAMIC_SRV_COUNT;
+    if (direct.bindlessTextureCursor >= DX_BINDLESS_TEXTURE_CAPACITY)
     {
         fprintf(stderr, "DirectX: bindless texture heap exhausted");
         return 0;
     }
-    return direct.bindlessCursor++;
+    return direct.bindlessTextureCursor++;
 }
 
 static void dx_release_bindless_texture_view(dx_texture_view_native_t& native)
 {
-    if (!native.bindless) return;
-    direct.bindlessFree.push_back(native.bindless);
-    native.bindless = 0;
+    if (!native.bindlessTexture) return;
+    direct.bindlessTextureFree.push_back(native.bindlessTexture);
+    native.bindlessTexture = 0;
 }
 
 static uint32_t dx_alloc_bindless_buffer()
@@ -836,9 +836,9 @@ static uint32_t dx_alloc_bindless_buffer()
 
 static void dx_release_bindless_buffer(dx_buffer_native_t& native)
 {
-    if (!native.bindless) return;
-    direct.bindlessBufferFree.push_back(native.bindless);
-    native.bindless = 0;
+    if (!native.bindlessBuffer) return;
+    direct.bindlessBufferFree.push_back(native.bindlessBuffer);
+    native.bindlessBuffer = 0;
 }
 
 static D3D12_GPU_DESCRIPTOR_HANDLE dx_alloc_srv()
@@ -971,12 +971,12 @@ static void dx_flush_descriptors()
     D3D12_GPU_DESCRIPTOR_HANDLE bindlessStart = direct.srvHeap->GetGPUDescriptorHandleForHeapStart();
     if (native->cshader.BytecodeLength)
     {
-        direct.cmd->SetComputeRootDescriptorTable(native->bindlessRoot, bindlessStart);
+        direct.cmd->SetComputeRootDescriptorTable(native->bindlessTextureRoot, bindlessStart);
         direct.cmd->SetComputeRootDescriptorTable(native->bindlessBufferRoot, bindlessStart);
     }
     else
     {
-        direct.cmd->SetGraphicsRootDescriptorTable(native->bindlessRoot, bindlessStart);
+        direct.cmd->SetGraphicsRootDescriptorTable(native->bindlessTextureRoot, bindlessStart);
         direct.cmd->SetGraphicsRootDescriptorTable(native->bindlessBufferRoot, bindlessStart);
     }
     if (direct.pushCount)
@@ -1018,7 +1018,7 @@ void dx_load_library(ID3D12Device* device, ID3D12CommandQueue* queue)
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
     direct.device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&direct.dsvHeap));
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    heapDesc.NumDescriptors = DX_BINDLESS_SRV_CAPACITY + DX_BINDLESS_BUFFER_CAPACITY;
+    heapDesc.NumDescriptors = DX_BINDLESS_TEXTURE_CAPACITY + DX_BINDLESS_BUFFER_CAPACITY;
     heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     direct.device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&direct.srvHeap));
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
@@ -1031,7 +1031,7 @@ void dx_load_library(ID3D12Device* device, ID3D12CommandQueue* queue)
     direct.samplerSize = direct.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     direct.srvCursor = 1;
     direct.samplerCursor = 0;
-    direct.bindlessCursor = DX_DYNAMIC_SRV_COUNT;
+    direct.bindlessTextureCursor = DX_DYNAMIC_SRV_COUNT;
     direct.bindlessBufferCursor = 1;
 
     direct.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&direct.fence));
@@ -1124,7 +1124,7 @@ void dx_load_library(ID3D12Device* device, ID3D12CommandQueue* queue)
     limits.max_compute_workgroup_size_y = D3D12_CS_THREAD_GROUP_MAX_Y;
     limits.max_compute_workgroup_size_z = D3D12_CS_THREAD_GROUP_MAX_Z;
     limits.max_compute_workgroups_per_dimension = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-    limits.max_bindless_textures = DX_BINDLESS_SRV_CAPACITY - DX_DYNAMIC_SRV_COUNT;
+    limits.max_bindless_textures = DX_BINDLESS_TEXTURE_CAPACITY - DX_DYNAMIC_SRV_COUNT;
     limits.max_push_constant_size = (uint32_t)sizeof(direct.pushData);
     limits.max_texture_samples = 1;
     limits.max_uniform_buffers_per_shader_stage = 14;
@@ -1198,8 +1198,8 @@ void dx_unload_library()
     }
     direct.buffers.clear();
     direct.textureViews.clear();
-    direct.bindlessFree.clear();
-    direct.bindlessCursor = 0;
+    direct.bindlessTextureFree.clear();
+    direct.bindlessTextureCursor = 0;
     direct.bindlessBufferFree.clear();
     direct.bindlessBufferCursor = 1;
     for (auto& item : direct.textures)
@@ -1384,12 +1384,12 @@ rt_buffer_t dx_create_buffer(rt_buffer_info_t const& info)
             srv.Buffer.FirstElement = 0;
             srv.Buffer.NumElements = (UINT)(desc.Width / 4);
             srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-            direct.device->CreateShaderResourceView(native.handle.Get(), &srv, dx_srv_cpu_index(DX_BINDLESS_SRV_CAPACITY + index));
+            direct.device->CreateShaderResourceView(native.handle.Get(), &srv, dx_srv_cpu_index(DX_BINDLESS_TEXTURE_CAPACITY + index));
             if (native.heap != D3D12_HEAP_TYPE_UPLOAD)
             {
                 dx_transition_buffer(native, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
-            native.bindless = index;
+            native.bindlessBuffer = index;
             result.bindless = index;
         }
     }
@@ -1695,7 +1695,7 @@ rt_texture_view_t dx_create_texture_view(rt_texture_t& texture, rt_texture_view_
         if (index)
         {
             direct.device->CreateShaderResourceView(tex->handle.Get(), &srv, dx_srv_cpu_index(index));
-            native.bindless = index;
+            native.bindlessTexture = index;
             result.bindless = index;
         }
     }
@@ -1759,7 +1759,7 @@ static void dx_use_layout(dx_module_native_t& native, rt_layout_t const& layout,
     }
     native.rootSignature = src->rootSignature;
     native.descriptorCount = src->count;
-    native.bindlessRoot = src->bindlessRoot;
+    native.bindlessTextureRoot = src->bindlessTextureRoot;
     native.bindlessBufferRoot = src->bindlessBufferRoot;
     for (uint32_t i = 0; i < src->count; ++i)
     {
@@ -1834,23 +1834,23 @@ rt_layout_t dx_create_layout(rt_layout_info_t const& info)
         native.count++;
         paramCount++;
     }
-    D3D12_DESCRIPTOR_RANGE bindlessRange = {};
-    bindlessRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    bindlessRange.NumDescriptors = DX_BINDLESS_SRV_CAPACITY;
-    bindlessRange.BaseShaderRegister = 0;
-    bindlessRange.RegisterSpace = 1;
+    D3D12_DESCRIPTOR_RANGE bindlessTextureRange = {};
+    bindlessTextureRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    bindlessTextureRange.NumDescriptors = DX_BINDLESS_TEXTURE_CAPACITY;
+    bindlessTextureRange.BaseShaderRegister = 2;
+    bindlessTextureRange.RegisterSpace = 1;
     params[paramCount].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[paramCount].DescriptorTable.NumDescriptorRanges = 1;
-    params[paramCount].DescriptorTable.pDescriptorRanges = &bindlessRange;
+    params[paramCount].DescriptorTable.pDescriptorRanges = &bindlessTextureRange;
     params[paramCount].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    native.bindlessRoot = paramCount;
+    native.bindlessTextureRoot = paramCount;
     paramCount++;
     D3D12_DESCRIPTOR_RANGE bindlessBufferRange = {};
     bindlessBufferRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     bindlessBufferRange.NumDescriptors = DX_BINDLESS_BUFFER_CAPACITY;
-    bindlessBufferRange.BaseShaderRegister = 0;
+    bindlessBufferRange.BaseShaderRegister = 2;
     bindlessBufferRange.RegisterSpace = 2;
-    bindlessBufferRange.OffsetInDescriptorsFromTableStart = DX_BINDLESS_SRV_CAPACITY;
+    bindlessBufferRange.OffsetInDescriptorsFromTableStart = DX_BINDLESS_TEXTURE_CAPACITY;
     params[paramCount].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[paramCount].DescriptorTable.NumDescriptorRanges = 1;
     params[paramCount].DescriptorTable.pDescriptorRanges = &bindlessBufferRange;

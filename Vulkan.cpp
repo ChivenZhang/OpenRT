@@ -585,7 +585,7 @@ struct vk_buffer_native_t
     VkDeviceSize mappedSize = 0;
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     VkAccessFlags access = 0;
-    uint32_t bindless = 0;
+    uint32_t bindlessBuffer = 0;
 };
 
 struct vk_texture_native_t
@@ -610,7 +610,7 @@ struct vk_texture_view_native_t
 {
     VkImageView handle = nullptr;
     vk_texture_native_t* texture = nullptr;
-    uint32_t bindless = 0;
+    uint32_t bindlessTexture = 0;
 };
 
 struct vk_sampler_native_t
@@ -729,14 +729,14 @@ struct vk_native_t
     VkDescriptorPool bindlessPool = nullptr;
     VkDescriptorSetLayout bindlessLayout = nullptr;
     VkDescriptorSet bindlessSet = nullptr;
-    VkImage bindlessImage = nullptr;
-    VkDeviceMemory bindlessMemory = nullptr;
-    VkImageView bindlessPlaceholder = nullptr;
+    VkImage bindlessTextureImage = nullptr;
+    VkDeviceMemory bindlessTextureMemory = nullptr;
+    VkImageView bindlessTexturePlaceholder = nullptr;
     VkBuffer bindlessBuffer = nullptr;
     VkDeviceMemory bindlessBufferMemory = nullptr;
-    uint32_t bindlessCapacity = 0;
-    uint32_t bindlessCursor = 1;
-    std::vector<uint32_t> bindlessFree;
+    uint32_t bindlessTextureCapacity = 0;
+    uint32_t bindlessTextureCursor = 1;
+    std::vector<uint32_t> bindlessTextureFree;
     uint32_t bindlessBufferCapacity = 0;
     uint32_t bindlessBufferCursor = 1;
     std::vector<uint32_t> bindlessBufferFree;
@@ -1097,12 +1097,12 @@ static void vk_destroy_bindless()
             vkDestroyDescriptorPool(vulkan.device, vulkan.bindlessPool, vulkan.allocator);
         if (vulkan.bindlessLayout)
             vkDestroyDescriptorSetLayout(vulkan.device, vulkan.bindlessLayout, vulkan.allocator);
-        if (vulkan.bindlessPlaceholder)
-            vkDestroyImageView(vulkan.device, vulkan.bindlessPlaceholder, vulkan.allocator);
-        if (vulkan.bindlessImage)
-            vkDestroyImage(vulkan.device, vulkan.bindlessImage, vulkan.allocator);
-        if (vulkan.bindlessMemory)
-            vkFreeMemory(vulkan.device, vulkan.bindlessMemory, vulkan.allocator);
+        if (vulkan.bindlessTexturePlaceholder)
+            vkDestroyImageView(vulkan.device, vulkan.bindlessTexturePlaceholder, vulkan.allocator);
+        if (vulkan.bindlessTextureImage)
+            vkDestroyImage(vulkan.device, vulkan.bindlessTextureImage, vulkan.allocator);
+        if (vulkan.bindlessTextureMemory)
+            vkFreeMemory(vulkan.device, vulkan.bindlessTextureMemory, vulkan.allocator);
         if (vulkan.bindlessBuffer)
             vkDestroyBuffer(vulkan.device, vulkan.bindlessBuffer, vulkan.allocator);
         if (vulkan.bindlessBufferMemory)
@@ -1111,14 +1111,14 @@ static void vk_destroy_bindless()
     vulkan.bindlessPool = nullptr;
     vulkan.bindlessLayout = nullptr;
     vulkan.bindlessSet = nullptr;
-    vulkan.bindlessPlaceholder = nullptr;
-    vulkan.bindlessImage = nullptr;
-    vulkan.bindlessMemory = nullptr;
+    vulkan.bindlessTexturePlaceholder = nullptr;
+    vulkan.bindlessTextureImage = nullptr;
+    vulkan.bindlessTextureMemory = nullptr;
     vulkan.bindlessBuffer = nullptr;
     vulkan.bindlessBufferMemory = nullptr;
-    vulkan.bindlessCapacity = 0;
-    vulkan.bindlessCursor = 1;
-    vulkan.bindlessFree.clear();
+    vulkan.bindlessTextureCapacity = 0;
+    vulkan.bindlessTextureCursor = 1;
+    vulkan.bindlessTextureFree.clear();
     vulkan.bindlessBufferCapacity = 0;
     vulkan.bindlessBufferCursor = 1;
     vulkan.bindlessBufferFree.clear();
@@ -1126,14 +1126,14 @@ static void vk_destroy_bindless()
 
 static void vk_write_bindless_texture_view(uint32_t index, VkImageView view)
 {
-    if (!vulkan.bindlessSet || index == 0 || index >= vulkan.bindlessCapacity) return;
+    if (!vulkan.bindlessSet || index == 0 || index >= vulkan.bindlessTextureCapacity) return;
     VkDescriptorImageInfo imageInfo = {};
-    imageInfo.imageView = view ? view : vulkan.bindlessPlaceholder;
+    imageInfo.imageView = view ? view : vulkan.bindlessTexturePlaceholder;
     imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkWriteDescriptorSet write = {};
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     write.dstSet = vulkan.bindlessSet;
-    write.dstBinding = 0;
+    write.dstBinding = 2;
     write.dstArrayElement = index;
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -1144,31 +1144,31 @@ static void vk_write_bindless_texture_view(uint32_t index, VkImageView view)
 static uint32_t vk_alloc_bindless_texture_view()
 {
     if (!vulkan.bindlessSet) return 0;
-    if (!vulkan.bindlessFree.empty())
+    if (!vulkan.bindlessTextureFree.empty())
     {
-        uint32_t index = vulkan.bindlessFree.back();
-        vulkan.bindlessFree.pop_back();
+        uint32_t index = vulkan.bindlessTextureFree.back();
+        vulkan.bindlessTextureFree.pop_back();
         return index;
     }
-    if (vulkan.bindlessCursor >= vulkan.bindlessCapacity)
+    if (vulkan.bindlessTextureCursor >= vulkan.bindlessTextureCapacity)
     {
         fprintf(stderr, "Vulkan: bindless texture heap exhausted");
         return 0;
     }
-    return vulkan.bindlessCursor++;
+    return vulkan.bindlessTextureCursor++;
 }
 
 static void vk_release_bindless_texture_view(vk_texture_view_native_t& native)
 {
-    if (!native.bindless) return;
-    vk_write_bindless_texture_view(native.bindless, nullptr);
-    vulkan.bindlessFree.push_back(native.bindless);
-    native.bindless = 0;
+    if (!native.bindlessTexture) return;
+    vk_write_bindless_texture_view(native.bindlessTexture, nullptr);
+    vulkan.bindlessTextureFree.push_back(native.bindlessTexture);
+    native.bindlessTexture = 0;
 }
 
 static void vk_write_bindless_buffer(uint32_t index, VkBuffer buffer, VkDeviceSize size)
 {
-    if (!vulkan.bindlessSet || index == 0 || index >= vulkan.bindlessBufferCapacity) return;
+    if (!vulkan.bindlessSet || index == 0 || index >= vulkan.bindlessTextureCapacity + vulkan.bindlessBufferCapacity) return;
     VkDescriptorBufferInfo bufferInfo = {};
     bufferInfo.buffer = buffer ? buffer : vulkan.bindlessBuffer;
     bufferInfo.offset = 0;
@@ -1193,7 +1193,7 @@ static uint32_t vk_alloc_bindless_buffer()
         vulkan.bindlessBufferFree.pop_back();
         return index;
     }
-    if (vulkan.bindlessBufferCursor >= vulkan.bindlessBufferCapacity)
+    if (vulkan.bindlessBufferCursor >= vulkan.bindlessTextureCapacity + vulkan.bindlessBufferCapacity)
     {
         fprintf(stderr, "Vulkan: bindless buffer heap exhausted");
         return 0;
@@ -1203,10 +1203,10 @@ static uint32_t vk_alloc_bindless_buffer()
 
 static void vk_release_bindless_buffer(vk_buffer_native_t& native)
 {
-    if (!native.bindless) return;
-    vk_write_bindless_buffer(native.bindless, nullptr, 0);
-    vulkan.bindlessBufferFree.push_back(native.bindless);
-    native.bindless = 0;
+    if (!native.bindlessBuffer) return;
+    vk_write_bindless_buffer(native.bindlessBuffer, nullptr, 0);
+    vulkan.bindlessBufferFree.push_back(native.bindlessBuffer);
+    native.bindlessBuffer = 0;
 }
 
 static void vk_init_bindless()
@@ -1217,66 +1217,86 @@ static void vk_init_bindless()
     props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     props.pNext = &indexing;
     vkGetPhysicalDeviceProperties2(vulkan.physicalDevice, &props);
-    uint32_t limit = indexing.maxDescriptorSetUpdateAfterBindSampledImages;
-    if (limit < 2) return;
-    uint32_t count = limit > 65536u ? 65536u : limit;
+    uint32_t textureLimit = indexing.maxDescriptorSetUpdateAfterBindSampledImages;
+    if (textureLimit < 2) return;
+    uint32_t count = textureLimit > 65536u ? 65536u : textureLimit;
     uint32_t bufferLimit = indexing.maxDescriptorSetUpdateAfterBindStorageBuffers;
     uint32_t bufferCount = bufferLimit < 2 ? 0u : (bufferLimit > 65536u ? 65536u : bufferLimit);
-
-    VkDescriptorSetLayoutBinding bindings[2] = {};
-    VkDescriptorBindingFlags bindingFlags[2] = {};
-    uint32_t bindingCount = 0;
-    bindings[bindingCount].binding = 0;
-    bindings[bindingCount].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    bindings[bindingCount].descriptorCount = count;
-    bindings[bindingCount].stageFlags = VK_SHADER_STAGE_ALL;
-    bindingFlags[bindingCount] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
-    bindingCount++;
     if (bufferCount >= 2)
     {
-        bindings[bindingCount].binding = 2;
-        bindings[bindingCount].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        bindings[bindingCount].descriptorCount = bufferCount;
-        bindings[bindingCount].stageFlags = VK_SHADER_STAGE_ALL;
-        bindingFlags[bindingCount] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
-        bindingCount++;
+        uint32_t shared = textureLimit < bufferLimit ? textureLimit : bufferLimit;
+        if (shared > 131072u) shared = 131072u;
+        if (shared < 4)
+            bufferCount = 0;
+        else
+        {
+            count = shared / 2;
+            bufferCount = shared - count;
+        }
+    }
+
+    VkDescriptorType mutableTypes[] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    VkMutableDescriptorTypeListEXT typeList = {};
+    typeList.descriptorTypeCount = 2;
+    typeList.pDescriptorTypes = mutableTypes;
+    VkMutableDescriptorTypeCreateInfoEXT mutableInfo = {};
+    mutableInfo.sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT;
+    mutableInfo.mutableDescriptorTypeListCount = 1;
+    mutableInfo.pMutableDescriptorTypeLists = &typeList;
+
+    VkDescriptorSetLayoutBinding bindings[1] = {};
+    VkDescriptorBindingFlags bindingFlags[1] = {};
+    bindings[0].binding = 2;
+    bindings[0].stageFlags = VK_SHADER_STAGE_ALL;
+    bindingFlags[0] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+    bool mutableHeap = bufferCount >= 2;
+    if (mutableHeap)
+    {
+        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+        bindings[0].descriptorCount = count + bufferCount;
+    }
+    else
+    {
+        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        bindings[0].descriptorCount = count;
+        bufferCount = 0;
     }
 
     VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo = {};
     flagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-    flagsInfo.bindingCount = bindingCount;
+    flagsInfo.pNext = mutableHeap ? &mutableInfo : nullptr;
+    flagsInfo.bindingCount = 1;
     flagsInfo.pBindingFlags = bindingFlags;
     VkDescriptorSetLayoutCreateInfo layoutInfo = {};
     layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     layoutInfo.pNext = &flagsInfo;
     layoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-    layoutInfo.bindingCount = bindingCount;
+    layoutInfo.bindingCount = 1;
     layoutInfo.pBindings = bindings;
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     if (vkCreateDescriptorSetLayout(vulkan.device, &layoutInfo, vulkan.allocator, &layout) != VK_SUCCESS)
         layout = VK_NULL_HANDLE;
-    if (!layout && bindingCount > 1 && bufferCount >= 2)
+    if (!layout && mutableHeap)
     {
         bufferCount = 0;
-        bindingCount--;
-        flagsInfo.bindingCount = bindingCount;
-        layoutInfo.bindingCount = bindingCount;
+        mutableHeap = false;
+        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        bindings[0].descriptorCount = count;
+        flagsInfo.pNext = nullptr;
         if (vkCreateDescriptorSetLayout(vulkan.device, &layoutInfo, vulkan.allocator, &layout) != VK_SUCCESS)
             layout = VK_NULL_HANDLE;
     }
     if (!layout) return;
     vulkan.bindlessLayout = layout;
 
-    VkDescriptorPoolSize poolSizes[2] = {};
-    uint32_t poolSizeCount = 0;
-    poolSizes[poolSizeCount++] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, count};
-    if (bufferCount >= 2)
-        poolSizes[poolSizeCount++] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bufferCount};
+    VkDescriptorPoolSize poolSizes[1] = {};
+    poolSizes[0].type = mutableHeap ? VK_DESCRIPTOR_TYPE_MUTABLE_EXT : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    poolSizes[0].descriptorCount = mutableHeap ? count + bufferCount : count;
     VkDescriptorPoolCreateInfo poolInfo = {};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     poolInfo.maxSets = 1;
-    poolInfo.poolSizeCount = poolSizeCount;
+    poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = poolSizes;
     if (vkCreateDescriptorPool(vulkan.device, &poolInfo, vulkan.allocator, &vulkan.bindlessPool) != VK_SUCCESS)
     {
@@ -1306,32 +1326,32 @@ static void vk_init_bindless()
     imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     imageInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
     imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(vulkan.device, &imageInfo, vulkan.allocator, &vulkan.bindlessImage) != VK_SUCCESS)
+    if (vkCreateImage(vulkan.device, &imageInfo, vulkan.allocator, &vulkan.bindlessTextureImage) != VK_SUCCESS)
     {
         vk_destroy_bindless();
         return;
     }
     VkMemoryRequirements req = {};
-    vkGetImageMemoryRequirements(vulkan.device, vulkan.bindlessImage, &req);
+    vkGetImageMemoryRequirements(vulkan.device, vulkan.bindlessTextureImage, &req);
     VkMemoryAllocateInfo memInfo = {};
     memInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     memInfo.allocationSize = req.size;
     memInfo.memoryTypeIndex = vk_find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (vkAllocateMemory(vulkan.device, &memInfo, vulkan.allocator, &vulkan.bindlessMemory) != VK_SUCCESS ||
-        vkBindImageMemory(vulkan.device, vulkan.bindlessImage, vulkan.bindlessMemory, 0) != VK_SUCCESS)
+    if (vkAllocateMemory(vulkan.device, &memInfo, vulkan.allocator, &vulkan.bindlessTextureMemory) != VK_SUCCESS ||
+        vkBindImageMemory(vulkan.device, vulkan.bindlessTextureImage, vulkan.bindlessTextureMemory, 0) != VK_SUCCESS)
     {
         vk_destroy_bindless();
         return;
     }
     VkImageViewCreateInfo placeholderInfo = {};
     placeholderInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    placeholderInfo.image = vulkan.bindlessImage;
+    placeholderInfo.image = vulkan.bindlessTextureImage;
     placeholderInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
     placeholderInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
     placeholderInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     placeholderInfo.subresourceRange.levelCount = 1;
     placeholderInfo.subresourceRange.layerCount = 1;
-    if (vkCreateImageView(vulkan.device, &placeholderInfo, vulkan.allocator, &vulkan.bindlessPlaceholder) != VK_SUCCESS)
+    if (vkCreateImageView(vulkan.device, &placeholderInfo, vulkan.allocator, &vulkan.bindlessTexturePlaceholder) != VK_SUCCESS)
     {
         vk_destroy_bindless();
         return;
@@ -1346,7 +1366,7 @@ static void vk_init_bindless()
         return;
     }
     vk_texture_native_t image = {};
-    image.handle = vulkan.bindlessImage;
+    image.handle = vulkan.bindlessTextureImage;
     image.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     image.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     vk_transition_image(image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1390,10 +1410,10 @@ static void vk_init_bindless()
         }
     }
 
-    vulkan.bindlessCapacity = count;
-    vulkan.bindlessCursor = 1;
+    vulkan.bindlessTextureCapacity = count;
+    vulkan.bindlessTextureCursor = 1;
     vulkan.bindlessBufferCapacity = bufferCount;
-    vulkan.bindlessBufferCursor = 1;
+    vulkan.bindlessBufferCursor = count + 1;
 }
 
 static uint32_t vk_sample_count(VkSampleCountFlags flags);
@@ -1583,8 +1603,8 @@ void vk_load_library(VkInstance instance, VkPhysicalDevice physical, VkDevice de
         if (device.maxComputeWorkGroupCount[1] < groups) groups = device.maxComputeWorkGroupCount[1];
         if (device.maxComputeWorkGroupCount[2] < groups) groups = device.maxComputeWorkGroupCount[2];
         limits.max_compute_workgroups_per_dimension = groups;
-        uint32_t bindless = indexing.maxDescriptorSetUpdateAfterBindSampledImages;
-        limits.max_bindless_textures = bindless > 65536u ? 65536u : bindless;
+        uint32_t bindlessTexture = indexing.maxDescriptorSetUpdateAfterBindSampledImages;
+        limits.max_bindless_textures = bindlessTexture > 65536u ? 65536u : bindlessTexture;
         limits.max_push_constant_size = device.maxPushConstantsSize < 128u ? device.maxPushConstantsSize : 128u;
     }
     vulkan.limits = limits;
@@ -1915,7 +1935,7 @@ rt_buffer_t vk_create_buffer(rt_buffer_info_t const& info)
         if (index)
         {
             vk_write_bindless_buffer(index, native.handle, info.size);
-            native.bindless = index;
+            native.bindlessBuffer = index;
             result.bindless = index;
         }
     }
@@ -2223,7 +2243,7 @@ rt_texture_view_t vk_create_texture_view(rt_texture_t& texture, rt_texture_view_
         if (index)
         {
             vk_write_bindless_texture_view(index, imageView);
-            native.bindless = index;
+            native.bindlessTexture = index;
             result.bindless = index;
         }
     }

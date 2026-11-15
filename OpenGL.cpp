@@ -464,7 +464,7 @@ static GLenum rt_to_gl_primitive(rt_primitive_t primitive)
 struct gl_buffer_native_t
 {
     GLuint handle = 0;
-    GLuint64 bindless = 0;
+    GLuint64 bindlessBuffer = 0;
     bool resident = false;
 };
 
@@ -482,7 +482,7 @@ struct gl_texture_native_t
 struct gl_texture_view_native_t
 {
     GLuint handle = 0;
-    GLuint64 bindlessHandle = 0;
+    GLuint64 bindlessTexture = 0;
     gl_texture_native_t* texture = nullptr;
 };
 
@@ -953,7 +953,7 @@ rt_buffer_t gl_create_buffer(rt_buffer_info_t const& info)
         glGetBufferParameterui64vNV(GL_ARRAY_BUFFER, GL_BUFFER_GPU_ADDRESS_NV, &address);
         if (address)
         {
-            native.bindless = address;
+            native.bindlessBuffer = address;
             native.resident = true;
             result.bindless = address;
         }
@@ -982,7 +982,7 @@ void gl_destroy_buffer(rt_buffer_t& buffer)
                 glMakeBufferNonResidentNV(GL_ARRAY_BUFFER);
                 glBindBuffer(GL_ARRAY_BUFFER, 0);
                 native->resident = false;
-                native->bindless = 0;
+                native->bindlessBuffer = 0;
             }
             glDeleteBuffers(1, &native->handle);
         }
@@ -1043,7 +1043,7 @@ void gl_unmap_buffer(rt_buffer_t& buffer)
     glUnmapBuffer(GL_ARRAY_BUFFER);
     if (auto* native = gl_buffer_native(buffer))
     {
-        if (native->bindless && !native->resident && GLEW_NV_shader_buffer_load)
+        if (native->bindlessBuffer && !native->resident && GLEW_NV_shader_buffer_load)
         {
             glMakeBufferResidentNV(GL_ARRAY_BUFFER, GL_READ_WRITE);
             native->resident = true;
@@ -1056,10 +1056,10 @@ void gl_unmap_buffer(rt_buffer_t& buffer)
 
 static void gl_release_bindless_texture_view(gl_texture_view_native_t& native)
 {
-    if (native.bindlessHandle)
+    if (native.bindlessTexture)
     {
-        glMakeTextureHandleNonResidentARB(native.bindlessHandle);
-        native.bindlessHandle = 0;
+        glMakeTextureHandleNonResidentARB(native.bindlessTexture);
+        native.bindlessTexture = 0;
     }
 }
 
@@ -1371,11 +1371,11 @@ rt_texture_view_t gl_create_texture_view(rt_texture_t& texture, rt_texture_view_
     result.native = &native;
     if ((usages & RT_TEXTURE_USAGE_TEXTURE_BINDLESS) && GLEW_ARB_bindless_texture && native.handle && result.target != RT_TEXTURE_2D_MULTISAMPLE)
     {
-        if (GLuint64 bindless = glGetTextureHandleARB(native.handle))
+        if (GLuint64 bindlessTexture = glGetTextureHandleARB(native.handle))
         {
-            glMakeTextureHandleResidentARB(bindless);
-            native.bindlessHandle = bindless;
-            result.bindless = bindless;
+            glMakeTextureHandleResidentARB(bindlessTexture);
+            native.bindlessTexture = bindlessTexture;
+            result.bindless = bindlessTexture;
         }
     }
     return result;

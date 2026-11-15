@@ -65,7 +65,7 @@
         uint handles[];
     };
     layout(set = 0, binding = 1) uniform sampler samp;
-    layout(set = 1, binding = 0) uniform texture2D textures[];
+    layout(set = 1, binding = 2) uniform texture2D textures[];
 
     const vec3 LIGHT_POSITION = vec3(5.0, 12.0, 8.0);
     const vec3 LIGHT_COLOR = vec3(1.0, 0.98, 0.94);
@@ -421,9 +421,14 @@ int main()
         .pNext = &features13,
         .dynamicRenderingLocalRead = VK_TRUE,
     };
+    VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutableDesc = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT,
+        .pNext = &features14,
+        .mutableDescriptorType = VK_TRUE,
+    };
     VkPhysicalDeviceMeshShaderFeaturesNV meshNV = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_NV,
-        .pNext = &features14,
+        .pNext = &mutableDesc,
         .taskShader = VK_TRUE,
         .meshShader = VK_TRUE,
     };
@@ -432,7 +437,7 @@ int main()
         .pNext = &meshNV,
     };
     const char* deviceExts[] = {
-        VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME, VK_KHR_MAINTENANCE1_EXTENSION_NAME, VK_NV_MESH_SHADER_EXTENSION_NAME,
+        VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME, VK_KHR_MAINTENANCE1_EXTENSION_NAME, VK_NV_MESH_SHADER_EXTENSION_NAME, VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME,
 #ifdef __APPLE__
         "VK_KHR_portability_subset",
 #endif
