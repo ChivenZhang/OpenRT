@@ -16,62 +16,9 @@
 #include <webgpu/webgpu.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include "../Slang/WebGPU-Render.h"
 #include <cstdio>
 #include <cstring>
-
-static constexpr auto VS = R"(
-    struct Push {
-        projView: mat4x4f,
-        meshMat: mat4x4f,
-    }
-    @group(0) @binding(16) var<uniform> push: Push;
-
-    struct VSOut {
-        @builtin(position) position: vec4f,
-        @location(0) world: vec3f,
-        @location(1) normal: vec3f,
-        @location(2) uv: vec2f,
-    };
-
-    @vertex
-    fn vs_main(@location(0) in_vertex: vec3f, @location(1) in_normal: vec3f, @location(2) in_uv: vec2f) -> VSOut {
-        var output: VSOut;
-        output.world = (push.meshMat * vec4f(in_vertex, 1.0)).xyz;
-        output.normal = (push.meshMat * vec4f(in_normal, 0.0)).xyz;
-        output.uv = in_uv;
-        output.position = push.projView * vec4f(output.world, 1.0);
-        return output;
-    }
-)";
-
-static constexpr auto FS = R"(
-    @group(0) @binding(0) var texture0: texture_2d<f32>;
-    @group(0) @binding(1) var sampler0: sampler;
-
-    @fragment
-    fn fs_main(@location(0) world: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f) -> @location(0) vec4f {
-        let light_position = vec3f(5.0, 5.0, 5.0);
-        let light_color = vec3f(1.0, 0.98, 0.94);
-        let light_intensity = 1.5;
-        let ambient_color = vec3f(0.1, 0.1, 0.1);
-        let diffuse_color = vec3f(1.0, 1.0, 1.0);
-        let specular_color = vec3f(0.5, 0.5, 0.5);
-        let shininess = 32.0;
-        let camera_position = vec3f(0.0, 0.0, 10.0);
-
-        let N = normalize(normal);
-        let L = normalize(light_position - world);
-        let V = normalize(camera_position - world);
-        let H = normalize(L + V);
-        let ambient = ambient_color;
-        let diff = max(dot(N, L), 0.0);
-        let diffuse = diff * diffuse_color * textureSample(texture0, sampler0, uv).rgb;
-        let spec = pow(max(dot(N, H), 0.0), shininess);
-        let specular = spec * specular_color;
-        let result = ambient + light_intensity * light_color * (diffuse + specular);
-        return vec4f(result, 1.0);
-    }
-)";
 
 static SDL_Window* window = nullptr;
 static WGPUInstance instance = nullptr;
@@ -188,12 +135,17 @@ void frame(int width, int height)
         .entry = {
             {.binding = 0, .type = RT_BINDING_TEXTURE},
             {.binding = 1, .type = RT_BINDING_SAMPLER},
+            {.binding = 3, .type = RT_BINDING_UNIFORM_BUFFER},
         },
+    });
+    static auto frameBuffer = rt_create_buffer({
+        .size = 256,
+        .usages = RT_BUFFER_USAGE_UNIFORM | RT_BUFFER_USAGE_MAP_WRITE,
     });
     static auto module = rt_create_module_render({
         .layout = layout,
-        .vshader = {.code = VS, .size = (uint32_t)strlen(VS), .entry = "vs_main"},
-        .fshader = {.code = FS, .size = (uint32_t)strlen(FS), .entry = "fs_main"},
+        .vshader = {.code = VS, .size = (uint32_t)strlen(VS), .entry = VS_ENTRY},
+        .fshader = {.code = FS, .size = (uint32_t)strlen(FS), .entry = FS_ENTRY},
         .colors = {{.format = colorFormat,}},
         .depth = {.write = true, .func = RT_LEQUAL,},
         .vertex = {rt_vertex_vertex, rt_vertex_normal, rt_vertex_uv,},
@@ -216,20 +168,26 @@ void frame(int width, int height)
 
         static auto texture0 = rt_load_texture_file("Earth.png", true);
         static auto sampler0 = rt_create_sampler({.min_filter = RT_LINEAR, .mag_filter = RT_LINEAR, .address_u = RT_REPEAT, .address_v = RT_REPEAT,});
+        auto projMat = glm::perspectiveRH_ZO(glm::radians(60.0f), (float)width / (float)height, 0.1f, 100.0f);
+        auto viewMat = glm::lookAt(glm::vec3(0, 2, 5), glm::vec3(0, 0, 0), glm::vec3(0, 1, 0));
+        auto meshMat = glm::rotate(glm::rotate(glm::mat4(1), glm::radians(-23.5f), glm::vec3(0, 0, 1)), (float)SDL_GetTicks() / 2000.0f, glm::vec3(0, 1, 0));
+        glm::mat4 matrices[2] = {projMat * viewMat, meshMat};
+        if (auto* memory = (glm::mat4*)rt_map_buffer(frameBuffer, RT_WRITE_ONLY, 0, sizeof(matrices)))
+        {
+            memory[0] = matrices[0];
+            memory[1] = matrices[1];
+            rt_unmap_buffer(frameBuffer);
+        }
+
         static auto binding = rt_create_binding({
             .layout = layout,
             .entry = {
                 {.binding = 0, .texture = texture0.default_view},
                 {.binding = 1, .sampler = sampler0},
+                {.binding = 3, .buffer = frameBuffer},
             },
         });
         rt_bind_binding(binding);
-
-        auto projMat = glm::perspectiveRH_ZO(glm::radians(60.0f), (float)width / (float)height, 0.1f, 100.0f);
-        auto viewMat = glm::lookAt(glm::vec3(0, 2, 5), glm::vec3(0, 0, 0), glm::vec3(0, 1, 0));
-        auto meshMat = glm::rotate(glm::rotate(glm::mat4(1), glm::radians(-23.5f), glm::vec3(0, 0, 1)), (float)SDL_GetTicks() / 2000.0f, glm::vec3(0, 1, 0));
-        glm::mat4 push[2] = {projMat * viewMat, meshMat};
-        rt_push_constant((const uint8_t*)push, sizeof(push));
 
         static auto mesh = rt_create_mesh_sphere(2, 64, 32);
         rt_draw_mesh(mesh);

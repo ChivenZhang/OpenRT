@@ -16,85 +16,13 @@
 #include <SDL3/SDL_properties.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include "../Slang/DirectX-Render.h"
 #include <d3d12.h>
 #include <dxgi1_6.h>
-#include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <cstdio>
-#include <vector>
 
 using Microsoft::WRL::ComPtr;
-
-static constexpr auto VS = R"(
-    cbuffer Push : register(b16)
-    {
-        column_major float4x4 projView;
-        column_major float4x4 meshMat;
-    };
-
-    struct VSIn
-    {
-        float3 in_vertex : TEXCOORD0;
-        float3 in_normal : TEXCOORD1;
-        float2 in_uv : TEXCOORD2;
-    };
-
-    struct VSOut
-    {
-        float4 position : SV_Position;
-        float3 vertex : TEXCOORD0;
-        float3 normal : TEXCOORD1;
-        float2 uv : TEXCOORD2;
-    };
-
-    VSOut main(VSIn input)
-    {
-        VSOut output;
-        output.vertex = mul(meshMat, float4(input.in_vertex, 1)).xyz;
-        output.normal = mul(meshMat, float4(input.in_normal, 0)).xyz;
-        output.uv = input.in_uv;
-        output.position = mul(projView, float4(output.vertex, 1));
-        return output;
-    }
-)";
-
-static constexpr auto FS = R"(
-    Texture2D texture0 : register(t0);
-    SamplerState sampler0 : register(s1);
-
-    struct PSIn
-    {
-        float4 position : SV_Position;
-        float3 vertex : TEXCOORD0;
-        float3 normal : TEXCOORD1;
-        float2 uv : TEXCOORD2;
-    };
-
-    static const float3 LIGHT_POSITION = float3(5.0, 5.0, 5.0);
-    static const float3 LIGHT_COLOR = float3(1.0, 0.98, 0.94);
-    static const float LIGHT_INTENSITY = 1.5;
-    static const float3 AMBIENT_COLOR = float3(0.1, 0.1, 0.1);
-    static const float3 DIFFUSE_COLOR = float3(1.0, 1.0, 1.0);
-    static const float3 SPECULAR_COLOR = float3(0.5, 0.5, 0.5);
-    static const float SHININESS = 32.0;
-    static const float3 CAMERA_POSITION = float3(0.0, 0.0, 10.0);
-
-    float4 main(PSIn input) : SV_Target0
-    {
-        float3 N = normalize(input.normal);
-        float3 L = normalize(LIGHT_POSITION - input.vertex);
-        float3 V = normalize(CAMERA_POSITION - input.vertex);
-        float3 H = normalize(L + V);
-
-        float3 ambient = AMBIENT_COLOR;
-        float diff = max(dot(N, L), 0.0);
-        float3 diffuse = diff * DIFFUSE_COLOR * texture0.Sample(sampler0, input.uv).rgb;
-        float spec = pow(max(dot(N, H), 0.0), SHININESS);
-        float3 specular = spec * SPECULAR_COLOR;
-        float3 result = ambient + LIGHT_INTENSITY * LIGHT_COLOR * (diffuse + specular);
-        return float4(result, 1);
-    }
-)";
 
 static ComPtr<ID3D12Device> device;
 static ComPtr<ID3D12CommandQueue> queue;
@@ -106,19 +34,6 @@ static ComPtr<ID3D12GraphicsCommandList> presentCmd;
 static ComPtr<ID3D12Fence> presentFence;
 static HANDLE presentEvent = nullptr;
 static UINT64 presentValue = 0;
-
-static std::vector<uint8_t> compile_shader(const char* source, const char* target)
-{
-    ComPtr<ID3DBlob> code, error;
-    HRESULT hr = D3DCompile(source, strlen(source), nullptr, nullptr, nullptr, "main", target, 0, 0, code.GetAddressOf(), error.GetAddressOf());
-    if (FAILED(hr))
-    {
-        fprintf(stderr, "[DirectX][ERROR] shader compile failed:\n%s", error ? (const char*)error->GetBufferPointer() : "");
-        abort();
-    }
-    auto* bytes = (const uint8_t*)code->GetBufferPointer();
-    return {bytes, bytes + code->GetBufferSize()};
-}
 
 static void wait_present()
 {
@@ -186,15 +101,21 @@ static void present(rt_texture_t& color)
 void frame(int width, int height)
 {
     wait_present();
-    static auto vs = compile_shader(VS, "vs_5_1");
-    static auto fs = compile_shader(FS, "ps_5_1");
     static auto layout = rt_create_layout({
-        .entry = {{.binding = 0, .type = RT_BINDING_TEXTURE}, {.binding = 1, .type = RT_BINDING_SAMPLER}},
+        .entry = {
+            {.binding = 0, .type = RT_BINDING_TEXTURE},
+            {.binding = 1, .type = RT_BINDING_SAMPLER},
+            {.binding = 3, .type = RT_BINDING_UNIFORM_BUFFER},
+        },
+    });
+    static auto frameBuffer = rt_create_buffer({
+        .size = 256,
+        .usages = RT_BUFFER_USAGE_UNIFORM | RT_BUFFER_USAGE_MAP_WRITE,
     });
     static auto module = rt_create_module_render({
         .layout = layout,
-        .vshader = {.code = (const char*)vs.data(), .size = (uint32_t)vs.size()},
-        .fshader = {.code = (const char*)fs.data(), .size = (uint32_t)fs.size()},
+        .vshader = {.code = (const char*)VS, .size = sizeof(VS), .entry = VS_ENTRY},
+        .fshader = {.code = (const char*)FS, .size = sizeof(FS), .entry = FS_ENTRY},
         .colors = {{.format = RT_TEXTURE_RGBA8UNORM,}},
         .depth = {.write = true, .func = RT_LEQUAL,},
         .vertex = {rt_vertex_vertex, rt_vertex_normal, rt_vertex_uv,},
@@ -209,8 +130,13 @@ void frame(int width, int height)
         auto projMat = glm::perspectiveRH_ZO(glm::radians(60.0f), (float)width / (float)height, 0.1f, 100.0f);
         auto viewMat = glm::lookAt(glm::vec3(0, 2, 5), glm::vec3(0, 0, 0), glm::vec3(0, 1, 0));
         auto meshMat = glm::rotate(glm::rotate(glm::mat4(1), glm::radians(-23.5f), glm::vec3(0, 0, 1)), (float)SDL_GetTicks() / 2000.0f, glm::vec3(0, 1, 0));
-        glm::mat4 push[2] = {projMat * viewMat, meshMat};
-        rt_push_constant((const uint8_t*)push, sizeof(push));
+        glm::mat4 matrices[2] = {projMat * viewMat, meshMat};
+        if (auto* memory = (glm::mat4*)rt_map_buffer(frameBuffer, RT_WRITE_ONLY, 0, sizeof(matrices)))
+        {
+            memory[0] = matrices[0];
+            memory[1] = matrices[1];
+            rt_unmap_buffer(frameBuffer);
+        }
 
         static auto texture0 = rt_load_texture_file("../../Earth.png", true);
         static auto sampler0 = rt_create_sampler({.min_filter = RT_LINEAR, .mag_filter = RT_LINEAR, .address_u = RT_REPEAT, .address_v = RT_REPEAT,});
@@ -219,6 +145,7 @@ void frame(int width, int height)
             .entry = {
                 {.binding = 0, .texture = texture0.default_view},
                 {.binding = 1, .sampler = sampler0},
+                {.binding = 3, .buffer = frameBuffer},
             },
         });
         rt_bind_binding(binding);

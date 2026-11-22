@@ -888,15 +888,20 @@ static MTL::Library* mt_create_library(const char* data, uint32_t length, const 
         fprintf(stderr, "[Metal][ERROR] %s: metallib is empty", stage);
         return nullptr;
     }
-    if (length < 4 || data[0] != 'M' || data[1] != 'T' || data[2] != 'L' || data[3] != 'B')
-    {
-        fprintf(stderr, "[Metal][ERROR] %s: expected a metallib (MTLB) binary", stage);
-        return nullptr;
-    }
     NS::Error* error = nullptr;
-    dispatch_data_t blob = dispatch_data_create(data, length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    MTL::Library* library = metal.device->newLibrary(blob, &error);
-    if (blob) dispatch_release(blob);
+    MTL::Library* library = nullptr;
+    if (length >= 4 && data[0] == 'M' && data[1] == 'T' && data[2] == 'L' && data[3] == 'B')
+    {
+        dispatch_data_t blob = dispatch_data_create(data, length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        library = metal.device->newLibrary(blob, &error);
+        if (blob) dispatch_release(blob);
+    }
+    else
+    {
+        NS::String* source = NS::String::alloc()->init(data, NS::UTF8StringEncoding);
+        library = metal.device->newLibrary(source, nullptr, &error);
+        mt_release(source);
+    }
     if (!library)
         mt_log_error(stage, error);
     return library;

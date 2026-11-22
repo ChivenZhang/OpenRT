@@ -14,6 +14,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include "../../OpenGL.h"
+#include "../Slang/OpenGL-Render.h"
 
 static void present(int width, int height, rt_texture_t& color)
 {
@@ -22,73 +23,16 @@ static void present(int width, int height, rt_texture_t& color)
 
 void frame(int width, int height)
 {
-    constexpr auto VS = R"(
-        #version 460
-        layout(location = 0) in vec3 in_vertex;
-        layout(location = 1) in vec3 in_normal;
-        layout(location = 2) in vec2 in_uv;
-        out vec3 vertex;
-        out vec3 normal;
-        out vec2 uv;
-
-        uniform mat4 projMat;
-        uniform mat4 viewMat;
-        uniform mat4 meshMat;
-
-        void main()
-        {
-            vertex = vec3(meshMat * vec4(in_vertex, 1));
-            normal = vec3(meshMat * vec4(in_normal, 0));
-            uv = in_uv;
-            gl_Position = projMat * viewMat * vec4(vertex, 1.0);
-        }
-    )";
-    constexpr auto FS = R"(
-        #version 460
-        in vec3 vertex;
-        in vec3 normal;
-        in vec2 uv;
-        out vec4 final;
-
-        layout(binding = 0) uniform sampler2D texture0;
-
-        const vec3 LIGHT_POSITION = vec3(5.0, 5.0, 5.0);
-        const vec3 LIGHT_COLOR = vec3(1.0, 0.98, 0.94);
-        const float LIGHT_INTENSITY = 1.5;
-
-        const vec3 AMBIENT_COLOR = vec3(0.1, 0.1, 0.1);
-        const vec3 DIFFUSE_COLOR = vec3(1.0, 1.0, 1.0);
-        const vec3 SPECULAR_COLOR = vec3(0.5, 0.5, 0.5);
-        const float SHININESS = 32.0;
-
-        const vec3 CAMERA_POSITION = vec3(0.0, 0.0, 10.0);
-
-        void main()
-        {
-            vec3 N = normalize(normal);
-
-            vec3 L = normalize(LIGHT_POSITION - vertex);
-
-            vec3 V = normalize(CAMERA_POSITION - vertex);
-
-            vec3 H = normalize(L + V);
-
-            vec3 ambient = AMBIENT_COLOR;
-
-            float diff = max(dot(N, L), 0.0);
-            vec3 diffuse = diff * DIFFUSE_COLOR * texture(texture0, uv).rgb;
-
-            float spec = pow(max(dot(N, H), 0.0), SHININESS);
-            vec3 specular = spec * SPECULAR_COLOR;
-
-            vec3 result = ambient + LIGHT_INTENSITY * LIGHT_COLOR * (diffuse + specular);
-
-            final = vec4(result, 1.0);
-        }
-    )";
-
     static auto layout = rt_create_layout({
-        .entry = {{.binding = 0, .type = RT_BINDING_TEXTURE}, {.binding = 0, .type = RT_BINDING_SAMPLER}},
+        .entry = {
+            {.binding = 0, .type = RT_BINDING_TEXTURE},
+            {.binding = 0, .type = RT_BINDING_SAMPLER},
+            {.binding = 3, .type = RT_BINDING_UNIFORM_BUFFER},
+        },
+    });
+    static auto frameBuffer = rt_create_buffer({
+        .size = 256,
+        .usages = RT_BUFFER_USAGE_UNIFORM | RT_BUFFER_USAGE_MAP_WRITE,
     });
     static auto module = rt_create_module_render({
         .layout = layout,
@@ -107,10 +51,13 @@ void frame(int width, int height)
         auto projMat = glm::perspective(glm::radians(60.0f), (float)width / (float)height, 0.1f, 100.0f);
         auto viewMat = glm::lookAt(glm::vec3(0, 2, 5), glm::vec3(0, 0, 0), glm::vec3(0, 1, 0));
         auto meshMat = glm::rotate(glm::rotate(glm::mat4(1), glm::radians(-23.5f), glm::vec3(0, 0, 1)), (float)SDL_GetTicks() / 2000.0f, glm::vec3(0, 1, 0));
-
-        rt_push_const_mat4("projMat", &projMat[0][0]);
-        rt_push_const_mat4("viewMat", &viewMat[0][0]);
-        rt_push_const_mat4("meshMat", &meshMat[0][0]);
+        glm::mat4 matrices[2] = {projMat * viewMat, meshMat};
+        if (auto* memory = (glm::mat4*)rt_map_buffer(frameBuffer, RT_WRITE_ONLY, 0, sizeof(matrices)))
+        {
+            memory[0] = matrices[0];
+            memory[1] = matrices[1];
+            rt_unmap_buffer(frameBuffer);
+        }
 
         static auto texture0 = rt_load_texture_file("../../Earth.png", true);
         static auto sampler0 = rt_create_sampler({.min_filter = RT_LINEAR, .mag_filter = RT_LINEAR, .address_u = RT_REPEAT, .address_v = RT_REPEAT,});
@@ -119,6 +66,7 @@ void frame(int width, int height)
             .entry = {
                 {.binding = 0, .texture = texture0.default_view},
                 {.binding = 0, .sampler = sampler0},
+                {.binding = 3, .buffer = frameBuffer},
             },
         });
         rt_bind_binding(binding);
