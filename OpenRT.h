@@ -798,49 +798,6 @@ struct rt_pass_render_t
         int32_t refer = 0;
     } stencil;
 
-    // Screen Mode
-
-    struct
-    {
-        struct
-        {
-            bool clear = false;
-            rt_color_t value;
-            struct
-            {
-                rt_blend_op_t func = RT_FUNC_ADD; // RT_FUNC_ADD / RT_FUNC_SUBTRACT / RT_FUNC_REVERSE_SUBTRACT / RT_MIN / RT_MAX
-                rt_blend_factor_t src = RT_BLEND_ONE; // RT_BLEND_ZERO / RT_BLEND_ONE / RT_BLEND_SRC_COLOR / RT_BLEND_ONE_MINUS_SRC_COLOR / RT_BLEND_DST_COLOR / RT_BLEND_ONE_MINUS_DST_COLOR / RT_BLEND_SRC_ALPHA / RT_BLEND_ONE_MINUS_SRC_ALPHA / RT_BLEND_DST_ALPHA / RT_BLEND_ONE_MINUS_DST_ALPHA / RT_BLEND_CONSTANT_COLOR / RT_BLEND_ONE_MINUS_CONSTANT_COLOR / RT_BLEND_CONSTANT_ALPHA / RT_BLEND_ONE_MINUS_CONSTANT_ALPHA / RT_BLEND_SRC_ALPHA_SATURATE
-                rt_blend_factor_t dst = RT_BLEND_ZERO; // RT_BLEND_ZERO / RT_BLEND_ONE / RT_BLEND_SRC_COLOR / RT_BLEND_ONE_MINUS_SRC_COLOR / RT_BLEND_DST_COLOR / RT_BLEND_ONE_MINUS_DST_COLOR / RT_BLEND_SRC_ALPHA / RT_BLEND_ONE_MINUS_SRC_ALPHA / RT_BLEND_DST_ALPHA / RT_BLEND_ONE_MINUS_DST_ALPHA / RT_BLEND_CONSTANT_COLOR / RT_BLEND_ONE_MINUS_CONSTANT_COLOR / RT_BLEND_CONSTANT_ALPHA / RT_BLEND_ONE_MINUS_CONSTANT_ALPHA / RT_BLEND_SRC_ALPHA_SATURATE
-            } blend;
-        } color;
-        struct
-        {
-            bool clear = false;
-            bool write = false;
-            float value = 1.0f;
-            float bias = 0.0f;
-            float biasSlope = 0.0f;
-            float biasClamp = 0.0f;
-            rt_compare_op_t func = RT_ALWAYS; // RT_NEVER / RT_LESS / RT_EQUAL / RT_LEQUAL / RT_GREATER / RT_NOTEQUAL / RT_GEQUAL / RT_ALWAYS
-        } depth;
-        struct
-        {
-            bool clear = false;
-            uint32_t read = 0xFFFFFFFF;
-            uint32_t write = 0xFFFFFFFF;
-            int32_t value = -1;
-            int32_t refer = 0;
-            rt_compare_op_t func = RT_ALWAYS; // RT_NEVER / RT_LESS / RT_EQUAL / RT_LEQUAL / RT_GREATER / RT_NOTEQUAL / RT_GEQUAL / RT_ALWAYS
-            rt_stencil_op_t sfail = RT_STENCIL_KEEP; // RT_STENCIL_KEEP / RT_STENCIL_ZERO / RT_STENCIL_REPLACE / RT_STENCIL_INCR / RT_STENCIL_INCR_WRAP / RT_STENCIL_DECR / RT_STENCIL_DECR_WRAP / RT_STENCIL_INVERT
-            rt_stencil_op_t zfail = RT_STENCIL_KEEP; // RT_STENCIL_KEEP / RT_STENCIL_ZERO / RT_STENCIL_REPLACE / RT_STENCIL_INCR / RT_STENCIL_INCR_WRAP / RT_STENCIL_DECR / RT_STENCIL_DECR_WRAP / RT_STENCIL_INVERT
-            union
-            {
-                rt_stencil_op_t spass = RT_STENCIL_KEEP; // RT_STENCIL_KEEP / RT_STENCIL_ZERO / RT_STENCIL_REPLACE / RT_STENCIL_INCR / RT_STENCIL_INCR_WRAP / RT_STENCIL_DECR / RT_STENCIL_DECR_WRAP / RT_STENCIL_INVERT
-                rt_stencil_op_t zpass; // RT_STENCIL_KEEP / RT_STENCIL_ZERO / RT_STENCIL_REPLACE / RT_STENCIL_INCR / RT_STENCIL_INCR_WRAP / RT_STENCIL_DECR / RT_STENCIL_DECR_WRAP / RT_STENCIL_INVERT
-            };
-        } stencil;
-    } screen;
-
     void* native = nullptr;
 };
 

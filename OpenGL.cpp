@@ -2023,182 +2023,99 @@ void gl_begin_render(rt_pass_render_t& pass)
 
     glDisable(GL_SCISSOR_TEST);
 
-    bool offscreen = pass.depth.texture.handle;
-    for (size_t i = 0; i < std::size(pass.colors) && !offscreen; ++i)
-    {
-        if (pass.colors[i].texture.handle)
-            offscreen = true;
-    }
-    opengl.stencilRefer = offscreen ? pass.stencil.refer : pass.screen.stencil.refer;
+    opengl.stencilRefer = pass.stencil.refer;
     glBlendColor(0.0f, 0.0f, 0.0f, 0.0f);
 
-    if (offscreen)
+    int32_t colorCount = 0;
+    uint32_t width = 0, height = 0;
+    GLuint colorNames[RT_MAX_COLOR_TEXTURE_NUM] = {};
+    GLuint depthName = 0;
+    GLenum colorAttachments[RT_MAX_COLOR_TEXTURE_NUM] = {};
+    for (size_t i = 0; i < std::size(pass.colors); ++i)
     {
-        // Render State
+        if (pass.colors[i].texture.handle == 0 || pass.colors[i].texture.format == RT_TEXTURE_NONE)
+            continue;
+        colorNames[i] = gl_texture_view_name(pass.colors[i].texture);
+        colorAttachments[i] = GL_COLOR_ATTACHMENT0 + (GLenum)i;
+        width = std::max(width, gl_texture_native(pass.colors[i].texture)->width);
+        height = std::max(height, gl_texture_native(pass.colors[i].texture)->height);
+        colorCount = (int32_t)i + 1;
+    }
+    if (pass.depth.texture.handle)
+    {
+        depthName = gl_texture_view_name(pass.depth.texture);
+        width = std::max(width, gl_texture_native(pass.depth.texture)->width);
+        height = std::max(height, gl_texture_native(pass.depth.texture)->height);
+    }
 
-        int32_t colorCount = 0;
-        uint32_t width = 0, height = 0;
-        GLuint colorNames[RT_MAX_COLOR_TEXTURE_NUM] = {};
-        GLuint depthName = 0;
-        GLenum colorAttachments[RT_MAX_COLOR_TEXTURE_NUM] = {};
-        for (size_t i = 0; i < std::size(pass.colors); ++i)
-        {
-            if (pass.colors[i].texture.handle == 0 || pass.colors[i].texture.format == RT_TEXTURE_NONE)
-                continue;
-            colorNames[i] = gl_texture_view_name(pass.colors[i].texture);
-            colorAttachments[i] = GL_COLOR_ATTACHMENT0 + (GLenum)i;
-            width = std::max(width, gl_texture_native(pass.colors[i].texture)->width);
-            height = std::max(height, gl_texture_native(pass.colors[i].texture)->height);
-            colorCount = (int32_t)i + 1;
-        }
-        if (pass.depth.texture.handle)
-        {
-            depthName = gl_texture_view_name(pass.depth.texture);
-            width = std::max(width, gl_texture_native(pass.depth.texture)->width);
-            height = std::max(height, gl_texture_native(pass.depth.texture)->height);
-        }
+    if (opengl.fbo == 0)
+        glGenFramebuffers(1, &opengl.fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, opengl.fbo);
 
-        if (opengl.fbo == 0)
-            glGenFramebuffers(1, &opengl.fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, opengl.fbo);
+    for (size_t i = 0; i < std::size(pass.colors); ++i)
+    {
+        GLenum target = colorNames[i] ? rt_to_gl_texture_target(pass.colors[i].texture.target) : GL_TEXTURE_2D;
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + (GLenum)i, target, colorNames[i], 0);
+    }
+    if (colorCount) glDrawBuffers(colorCount, colorAttachments);
 
-        for (size_t i = 0; i < std::size(pass.colors); ++i)
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    if (depthName)
+    {
+        GLenum target = rt_to_gl_texture_target(pass.depth.texture.target);
+        if (rt_texture_has_depth(pass.depth.texture.format) && rt_texture_has_stencil(pass.depth.texture.format))
         {
-            GLenum target = colorNames[i] ? rt_to_gl_texture_target(pass.colors[i].texture.target) : GL_TEXTURE_2D;
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + (GLenum)i, target, colorNames[i], 0);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, target, depthName, 0);
         }
-        glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, 0, 0);
-        glFramebufferTexture(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, 0, 0);
-        glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, 0, 0);
-        if (depthName)
+        else if (rt_texture_has_depth(pass.depth.texture.format))
         {
-            GLenum target = rt_to_gl_texture_target(pass.depth.texture.target);
-            if (rt_texture_has_depth(pass.depth.texture.format) && rt_texture_has_stencil(pass.depth.texture.format))
-            {
-                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, target, depthName, 0);
-            }
-            else if (rt_texture_has_depth(pass.depth.texture.format))
-            {
-                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, target, depthName, 0);
-            }
-            else if (rt_texture_has_stencil(pass.depth.texture.format))
-            {
-                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, target, depthName, 0);
-            }
-            else
-            {
-                fprintf(stderr, "Invalid depth attachment");
-                abort();
-            }
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, target, depthName, 0);
         }
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        else if (rt_texture_has_stencil(pass.depth.texture.format))
         {
-            fprintf(stderr, "Framebuffer not complete");
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, target, depthName, 0);
+        }
+        else
+        {
+            fprintf(stderr, "Invalid depth attachment");
             abort();
         }
-        if (colorCount) glDrawBuffers(colorCount, colorAttachments);
-        gl_set_viewport(0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f);
+    }
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+    {
+        fprintf(stderr, "Framebuffer not complete");
+        abort();
+    }
+    gl_set_viewport(0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f);
 
-        glDisable(GL_BLEND);
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glDepthMask(GL_TRUE);
-        glStencilMask(0xFFFFFFFF);
-        for (size_t i = 0; i < std::size(pass.colors); ++i)
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xFFFFFFFF);
+    for (size_t i = 0; i < std::size(pass.colors); ++i)
+    {
+        if (pass.colors[i].texture.handle == 0 || pass.colors[i].texture.format == RT_TEXTURE_NONE)
+            continue;
+
+        if (pass.colors[i].clear)
         {
-            if (pass.colors[i].texture.handle == 0 || pass.colors[i].texture.format == RT_TEXTURE_NONE)
-                continue;
-
-            if (pass.colors[i].clear)
-            {
-                glClearBufferfv(GL_COLOR, (int32_t)i, &pass.colors[i].value.r);
-            }
-        }
-
-        if (pass.depth.texture.handle &&
-            (rt_texture_has_depth(pass.depth.texture.format) || rt_texture_has_stencil(pass.depth.texture.format)))
-        {
-            if (pass.depth.clear && rt_texture_has_depth(pass.depth.texture.format))
-            {
-                glClearBufferfv(GL_DEPTH, 0, &pass.depth.value);
-            }
-            if (pass.stencil.clear && rt_texture_has_stencil(pass.depth.texture.format))
-            {
-                glClearBufferiv(GL_STENCIL, 0, &pass.stencil.value);
-            }
+            glClearBufferfv(GL_COLOR, (int32_t)i, &pass.colors[i].value.r);
         }
     }
-    else
+
+    if (pass.depth.texture.handle &&
+        (rt_texture_has_depth(pass.depth.texture.format) || rt_texture_has_stencil(pass.depth.texture.format)))
     {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glDepthMask(GL_TRUE);
-        glStencilMask(0xFFFFFFFF);
-        if (pass.screen.color.clear)
+        if (pass.depth.clear && rt_texture_has_depth(pass.depth.texture.format))
         {
-            glClearBufferfv(GL_COLOR, 0, &pass.screen.color.value.r);
+            glClearBufferfv(GL_DEPTH, 0, &pass.depth.value);
         }
-        if (pass.screen.depth.clear)
+        if (pass.stencil.clear && rt_texture_has_stencil(pass.depth.texture.format))
         {
-            glClearBufferfv(GL_DEPTH, 0, &pass.screen.depth.value);
+            glClearBufferiv(GL_STENCIL, 0, &pass.stencil.value);
         }
-        if (pass.screen.stencil.clear)
-        {
-            glClearBufferiv(GL_STENCIL, 0, &pass.screen.stencil.value);
-        }
-
-        // Render State
-
-        if (pass.screen.color.blend.func != RT_FUNC_ADD || pass.screen.color.blend.src != RT_BLEND_ONE ||
-            pass.screen.color.blend.dst != RT_BLEND_ZERO)
-        {
-            glEnable(GL_BLEND);
-        }
-        else
-        {
-            glDisable(GL_BLEND);
-        }
-        glBlendEquation(rt_to_gl_blend_op(pass.screen.color.blend.func));
-        glBlendFunc(rt_to_gl_blend_factor(pass.screen.color.blend.src), rt_to_gl_blend_factor(pass.screen.color.blend.dst));
-
-        // Depth State
-
-        if (pass.screen.depth.func == RT_ALWAYS && pass.screen.depth.write == false)
-        {
-            glDisable(GL_DEPTH_TEST);
-            glDepthMask(GL_TRUE);
-        }
-        else
-        {
-            glEnable(GL_DEPTH_TEST);
-            glDepthMask(pass.screen.depth.write);
-        }
-        glDepthFunc(rt_to_gl_compare(pass.screen.depth.func));
-
-        if (pass.screen.depth.bias == 0 && pass.screen.depth.biasSlope == 0)
-        {
-            glDisable(GL_POLYGON_OFFSET_FILL);
-        }
-        else
-        {
-            glEnable(GL_POLYGON_OFFSET_FILL);
-            glPolygonOffsetClamp(pass.screen.depth.biasSlope, pass.screen.depth.bias, pass.screen.depth.biasClamp);
-        }
-
-        // Stencil State
-
-        if (pass.screen.stencil.func != RT_ALWAYS || pass.screen.stencil.sfail != RT_STENCIL_KEEP ||
-            pass.screen.stencil.zfail != RT_STENCIL_KEEP || pass.screen.stencil.zpass != RT_STENCIL_KEEP)
-        {
-            glEnable(GL_STENCIL_TEST);
-        }
-        else
-        {
-            glDisable(GL_STENCIL_TEST);
-        }
-        glStencilMask(pass.screen.stencil.write);
-        glStencilFunc(rt_to_gl_compare(pass.screen.stencil.func), opengl.stencilRefer, pass.screen.stencil.read);
-        glStencilOp(rt_to_gl_stencil_op(pass.screen.stencil.sfail), rt_to_gl_stencil_op(pass.screen.stencil.zfail), rt_to_gl_stencil_op(pass.screen.stencil.zpass));
     }
 }
 
@@ -2213,14 +2130,7 @@ void gl_end_render(rt_pass_render_t& pass)
     opengl.currentRenderPass = nullptr;
     opengl.currentRenderModule = nullptr;
 
-    bool offscreen = pass.depth.texture.handle;
-    for (size_t i = 0; i < std::size(pass.colors) && !offscreen; ++i)
-    {
-        if (pass.colors[i].texture.handle)
-            offscreen = true;
-    }
-    if (offscreen)
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     pass.handle = 0;
     pass.native = nullptr;
 
@@ -2246,77 +2156,66 @@ void gl_bind_module_render(rt_module_render_t& module)
     glUseProgram(native->program);
     glBindVertexArray(native->vao);
 
-    bool offscreen = pass.depth.texture.handle;
-    for (size_t i = 0; i < std::size(pass.colors) && !offscreen; ++i)
+    glDisable(GL_BLEND);
+    for (size_t i = 0; i < std::size(pass.colors); ++i)
     {
-        if (pass.colors[i].texture.handle)
-            offscreen = true;
+        if (pass.colors[i].texture.handle == 0 || pass.colors[i].texture.format == RT_TEXTURE_NONE)
+            continue;
+
+        if (module.colors[i].color.func != RT_FUNC_ADD || module.colors[i].color.src != RT_BLEND_ONE ||
+            module.colors[i].color.dst != RT_BLEND_ZERO || module.colors[i].alpha.func != RT_FUNC_ADD ||
+            module.colors[i].alpha.src != RT_BLEND_ONE || module.colors[i].alpha.dst != RT_BLEND_ZERO)
+        {
+            glEnable(GL_BLEND);
+        }
+
+        glColorMaski((GLuint)i, module.colors[i].write.r, module.colors[i].write.g, module.colors[i].write.b, module.colors[i].write.a);
+        glBlendEquationSeparatei(i, rt_to_gl_blend_op(module.colors[i].color.func), rt_to_gl_blend_op(module.colors[i].alpha.func));
+        glBlendFuncSeparatei(i, rt_to_gl_blend_factor(module.colors[i].color.src), rt_to_gl_blend_factor(module.colors[i].color.dst), rt_to_gl_blend_factor(module.colors[i].alpha.src), rt_to_gl_blend_factor(module.colors[i].alpha.dst));
     }
-    if (offscreen)
+
+    // Depth State
+
+    if (module.depth.func == RT_ALWAYS && module.depth.write == false)
     {
-        // Blend State
-
-        glDisable(GL_BLEND);
-        for (size_t i = 0; i < std::size(pass.colors); ++i)
-        {
-            if (pass.colors[i].texture.handle == 0 || pass.colors[i].texture.format == RT_TEXTURE_NONE)
-                continue;
-
-            if (module.colors[i].color.func != RT_FUNC_ADD || module.colors[i].color.src != RT_BLEND_ONE ||
-                module.colors[i].color.dst != RT_BLEND_ZERO || module.colors[i].alpha.func != RT_FUNC_ADD ||
-                module.colors[i].alpha.src != RT_BLEND_ONE || module.colors[i].alpha.dst != RT_BLEND_ZERO)
-            {
-                glEnable(GL_BLEND);
-            }
-
-            glColorMaski((GLuint)i, module.colors[i].write.r, module.colors[i].write.g, module.colors[i].write.b, module.colors[i].write.a);
-            glBlendEquationSeparatei(i, rt_to_gl_blend_op(module.colors[i].color.func), rt_to_gl_blend_op(module.colors[i].alpha.func));
-            glBlendFuncSeparatei(i, rt_to_gl_blend_factor(module.colors[i].color.src), rt_to_gl_blend_factor(module.colors[i].color.dst), rt_to_gl_blend_factor(module.colors[i].alpha.src), rt_to_gl_blend_factor(module.colors[i].alpha.dst));
-        }
-
-        // Depth State
-
-        if (module.depth.func == RT_ALWAYS && module.depth.write == false)
-        {
-            glDisable(GL_DEPTH_TEST);
-            glDepthMask(GL_TRUE);
-        }
-        else
-        {
-            glEnable(GL_DEPTH_TEST);
-            glDepthMask(module.depth.write);
-        }
-        glDepthFunc(rt_to_gl_compare(module.depth.func));
-
-        if (module.depth.bias == 0 && module.depth.biasSlope == 0)
-        {
-            glDisable(GL_POLYGON_OFFSET_FILL);
-        }
-        else
-        {
-            glEnable(GL_POLYGON_OFFSET_FILL);
-            glPolygonOffsetClamp(module.depth.biasSlope, module.depth.bias, module.depth.biasClamp);
-        }
-
-        // Stencil State
-
-        if (module.stencil.back.func != RT_ALWAYS || module.stencil.back.sfail != RT_STENCIL_KEEP ||
-            module.stencil.back.zfail != RT_STENCIL_KEEP || module.stencil.back.zpass != RT_STENCIL_KEEP ||
-            module.stencil.front.func != RT_ALWAYS || module.stencil.front.sfail != RT_STENCIL_KEEP ||
-            module.stencil.front.zfail != RT_STENCIL_KEEP || module.stencil.front.zpass != RT_STENCIL_KEEP)
-        {
-            glEnable(GL_STENCIL_TEST);
-        }
-        else
-        {
-            glDisable(GL_STENCIL_TEST);
-        }
-        glStencilMask(module.stencil.write);
-        glStencilFuncSeparate(GL_BACK, rt_to_gl_compare(module.stencil.back.func), opengl.stencilRefer, module.stencil.read);
-        glStencilFuncSeparate(GL_FRONT, rt_to_gl_compare(module.stencil.front.func), opengl.stencilRefer, module.stencil.read);
-        glStencilOpSeparate(GL_BACK, rt_to_gl_stencil_op(module.stencil.back.sfail), rt_to_gl_stencil_op(module.stencil.back.zfail), rt_to_gl_stencil_op(module.stencil.back.zpass));
-        glStencilOpSeparate(GL_FRONT, rt_to_gl_stencil_op(module.stencil.front.sfail), rt_to_gl_stencil_op(module.stencil.front.zfail), rt_to_gl_stencil_op(module.stencil.front.zpass));
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_TRUE);
     }
+    else
+    {
+        glEnable(GL_DEPTH_TEST);
+        glDepthMask(module.depth.write);
+    }
+    glDepthFunc(rt_to_gl_compare(module.depth.func));
+
+    if (module.depth.bias == 0 && module.depth.biasSlope == 0)
+    {
+        glDisable(GL_POLYGON_OFFSET_FILL);
+    }
+    else
+    {
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffsetClamp(module.depth.biasSlope, module.depth.bias, module.depth.biasClamp);
+    }
+
+    // Stencil State
+
+    if (module.stencil.back.func != RT_ALWAYS || module.stencil.back.sfail != RT_STENCIL_KEEP ||
+        module.stencil.back.zfail != RT_STENCIL_KEEP || module.stencil.back.zpass != RT_STENCIL_KEEP ||
+        module.stencil.front.func != RT_ALWAYS || module.stencil.front.sfail != RT_STENCIL_KEEP ||
+        module.stencil.front.zfail != RT_STENCIL_KEEP || module.stencil.front.zpass != RT_STENCIL_KEEP)
+    {
+        glEnable(GL_STENCIL_TEST);
+    }
+    else
+    {
+        glDisable(GL_STENCIL_TEST);
+    }
+    glStencilMask(module.stencil.write);
+    glStencilFuncSeparate(GL_BACK, rt_to_gl_compare(module.stencil.back.func), opengl.stencilRefer, module.stencil.read);
+    glStencilFuncSeparate(GL_FRONT, rt_to_gl_compare(module.stencil.front.func), opengl.stencilRefer, module.stencil.read);
+    glStencilOpSeparate(GL_BACK, rt_to_gl_stencil_op(module.stencil.back.sfail), rt_to_gl_stencil_op(module.stencil.back.zfail), rt_to_gl_stencil_op(module.stencil.back.zpass));
+    glStencilOpSeparate(GL_FRONT, rt_to_gl_stencil_op(module.stencil.front.sfail), rt_to_gl_stencil_op(module.stencil.front.zfail), rt_to_gl_stencil_op(module.stencil.front.zpass));
 
     // Primitive State
 
@@ -2388,25 +2287,11 @@ void gl_set_stencil_reference(int32_t refer)
     }
     opengl.stencilRefer = refer;
 
-    rt_pass_render_t const& pass = *opengl.currentRenderPass;
-    bool offscreen = pass.depth.texture.handle;
-    for (size_t i = 0; i < std::size(pass.colors) && !offscreen; ++i)
-    {
-        if (pass.colors[i].texture.handle)
-            offscreen = true;
-    }
-    if (offscreen)
-    {
-        if (opengl.currentRenderModule == nullptr)
-            return;
-        rt_module_render_t const& module = *opengl.currentRenderModule;
-        glStencilFuncSeparate(GL_BACK, rt_to_gl_compare(module.stencil.back.func), refer, module.stencil.read);
-        glStencilFuncSeparate(GL_FRONT, rt_to_gl_compare(module.stencil.front.func), refer, module.stencil.read);
-    }
-    else
-    {
-        glStencilFunc(rt_to_gl_compare(pass.screen.stencil.func), refer, pass.screen.stencil.read);
-    }
+    if (opengl.currentRenderModule == nullptr)
+        return;
+    rt_module_render_t const& module = *opengl.currentRenderModule;
+    glStencilFuncSeparate(GL_BACK, rt_to_gl_compare(module.stencil.back.func), refer, module.stencil.read);
+    glStencilFuncSeparate(GL_FRONT, rt_to_gl_compare(module.stencil.front.func), refer, module.stencil.read);
 }
 
 void gl_draw_array(rt_buffer_view_t vbo[], uint32_t vbo_num, uint32_t vertex_num, uint32_t instance_num, uint32_t vertex_start, uint32_t instance_start)
@@ -3338,87 +3223,6 @@ void gl_draw_meshlet(rt_mesh_t& mesh)
 
 void gl_submit()
 {
-}
-
-// ====================================================================
-
-rt_mesh_t gl_create_mesh_screen()
-{
-    const float points[]
-    {
-        -1.0f, -1.0f, 0.0f,
-        +3.0f, -1.0f, 0.0f,
-        -1.0f, +3.0f, 0.0f,
-    };
-    const float uvs[]
-    {
-        0.0f, 0.0f,
-        2.0f, 0.0f,
-        0.0f, 2.0f,
-    };
-    return gl_create_mesh(points, nullptr, uvs, 3, nullptr, 0);
-}
-
-void gl_draw_screen(int width, int height, rt_color_t clear, rt_texture_t& texture)
-{
-    constexpr auto VS = R"(
-        #version 460
-        layout(location = 0) in vec3 in_vertex;
-        layout(location = 1) in vec3 in_normal;
-        layout(location = 2) in vec2 in_uv;
-        layout(location = 0) out vec3 vertex;
-        layout(location = 1) out vec3 normal;
-        layout(location = 2) out vec2 uv;
-
-        void main()
-        {
-            vertex = in_vertex;
-            normal = in_normal;
-            uv = in_uv;
-            gl_Position = vec4(in_vertex, 1.0);
-        }
-    )";
-    constexpr auto FS = R"(
-        #version 460
-        layout(location = 0) in vec3 vertex;
-        layout(location = 1) in vec3 normal;
-        layout(location = 2) in vec2 uv;
-        layout(location = 0) out vec4 final;
-
-        layout(binding = 0) uniform sampler2D texture0;
-
-        void main()
-        {
-            final = texture(texture0, uv);
-        }
-    )";
-    static auto layout = gl_create_layout({.entry = {{.binding = 0, .stages = RT_STAGE_FRAGMENT, .type = RT_BINDING_TEXTURE}}});
-    static auto module = gl_create_module_render({.layout = layout, .vshader = {.code = VS}, .fshader = {.code = FS}, .vertex = {rt_vertex_vertex, {}, rt_vertex_uv,},});
-    rt_pass_render_t pass = {.screen = {.color = { .clear = true, .value = clear,}, .depth = {.clear = true,}, .stencil = {.clear = true,}}};
-    gl_begin_render(pass);
-    static rt_binding_t binding = {};
-    static uint32_t boundView = 0;
-    if (texture.handle && texture.default_view.handle != boundView)
-    {
-        if (binding.handle)
-            gl_destroy_binding(binding);
-        binding = gl_create_binding({
-            .layout = layout,
-            .entry = {
-                {.binding = 0, .texture = texture.default_view},
-            },
-        });
-        boundView = texture.default_view.handle;
-    }
-    gl_bind_module_render(module);
-    gl_set_viewport(0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f);
-    if (texture.handle && binding.handle)
-    {
-        gl_bind_binding(binding);
-        static auto mesh = gl_create_mesh_screen();
-        gl_draw_mesh(mesh);
-    }
-    gl_end_render(pass);
 }
 
 #endif

@@ -11,10 +11,24 @@
 #define OPENRTX_IMPLEMENTATION
 #include "../../OpenRTX.h"
 #include <SDL3/SDL.h>
+#include <GL/glew.h>
 #include <cstddef>
 #include <glm/glm.hpp>
+
+static void present(int width, int height, rt_texture_t& color)
+{
+    GLuint name = color.default_view.native ? *static_cast<GLuint*>(color.default_view.native) : 0;
+    if (!name) return;
+    GLuint readFbo = 0;
+    glGenFramebuffers(1, &readFbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, name, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &readFbo);
+}
 #include <glm/gtc/matrix_transform.hpp>
-#include "../../OpenGL.h"
 
 static constexpr uint32_t INSTANCE_COUNT = 100;
 static constexpr uint32_t TEXTURE_COUNT = 4;
@@ -37,11 +51,6 @@ static rt_vertex_t rt_vertex_instance{
         {.location = 7, .offset = offsetof(Instance, albedo), .format = RT_VERTEX_UINT32},
     },
 };
-
-static void present(int width, int height, rt_texture_t& color)
-{
-    gl_draw_screen(width, height, {}, color);
-}
 
 static rt_texture_t load_bindless(const char* filename)
 {

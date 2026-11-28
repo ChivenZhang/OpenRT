@@ -92,7 +92,4 @@ void gl_draw_meshlet(rt_mesh_t& mesh);
 
 void gl_submit();
 
-rt_mesh_t gl_create_mesh_screen();
-void gl_draw_screen(int width, int height, rt_color_t clear, rt_texture_t& texture);
-
 #endif

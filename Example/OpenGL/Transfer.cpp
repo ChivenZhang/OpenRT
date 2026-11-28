@@ -10,14 +10,23 @@
 * =================================================*/
 #define OPENRTX_IMPLEMENTATION
 #include "../../OpenRTX.h"
-#include "../../OpenGL.h"
 #include <SDL3/SDL.h>
+#include <GL/glew.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
 static void present(int width, int height, rt_texture_t& color)
 {
-    gl_draw_screen(width, height, {}, color);
+    GLuint name = color.default_view.native ? *static_cast<GLuint*>(color.default_view.native) : 0;
+    if (!name) return;
+    GLuint readFbo = 0;
+    glGenFramebuffers(1, &readFbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, name, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &readFbo);
 }
 
 void frame(int width, int height)
@@ -123,7 +132,6 @@ void frame(int width, int height)
     }
 
     present(width, height, pass_color);
-
     rt_submit();
 }
 
