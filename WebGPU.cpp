@@ -528,6 +528,7 @@ struct wg_layout_native_t
 {
     WGPUBindGroupLayout bindGroupLayout = nullptr;
     WGPUPipelineLayout pipelineLayout = nullptr;
+    WGPUBindGroup defaultBindGroup = nullptr;
     wg_binding_kind_t kinds[RT_MAX_BINDING_HANDLE_NUM] = {};
     uint32_t bindings[RT_MAX_BINDING_HANDLE_NUM] = {};
     uint32_t entryIndex[RT_MAX_BINDING_HANDLE_NUM] = {};
@@ -967,10 +968,13 @@ void wg_unload_library()
     webgpu.currentBindingGroup = nullptr;
     for (auto& item : webgpu.layouts)
     {
+        if (item.second.defaultBindGroup)
+            wgpuBindGroupRelease(item.second.defaultBindGroup);
         if (item.second.pipelineLayout)
             wgpuPipelineLayoutRelease(item.second.pipelineLayout);
         if (item.second.bindGroupLayout)
             wgpuBindGroupLayoutRelease(item.second.bindGroupLayout);
+        item.second.defaultBindGroup = nullptr;
         item.second.pipelineLayout = nullptr;
         item.second.bindGroupLayout = nullptr;
     }
@@ -1435,6 +1439,7 @@ static void wg_use_layout(wg_module_native_t& native, rt_layout_t const& layout,
     }
     native.pipelineLayout = src->pipelineLayout;
     native.bindGroupLayout = src->bindGroupLayout;
+    native.bindGroup = src->defaultBindGroup;
     native.descriptorCount = src->count;
     for (uint32_t i = 0; i < src->count; ++i)
     {
@@ -1526,6 +1531,19 @@ rt_layout_t wg_create_layout(rt_layout_info_t const& info)
         webgpu.layouts.erase(handle);
         return {};
     }
+    if (native.count == 0 && webgpu.pushBuffer)
+    {
+        WGPUBindGroupEntry entry = {};
+        entry.binding = 16;
+        entry.buffer = webgpu.pushBuffer;
+        entry.offset = 0;
+        entry.size = 256;
+        WGPUBindGroupDescriptor groupDesc = {};
+        groupDesc.layout = native.bindGroupLayout;
+        groupDesc.entryCount = 1;
+        groupDesc.entries = &entry;
+        native.defaultBindGroup = wgpuDeviceCreateBindGroup(webgpu.device, &groupDesc);
+    }
     webgpu.layoutID = handle;
     result.handle = handle;
     result.native = &native;
@@ -1536,10 +1554,13 @@ void wg_destroy_layout(rt_layout_t& layout)
 {
     if (auto* native = wg_layout_native(layout))
     {
+        if (native->defaultBindGroup)
+            wgpuBindGroupRelease(native->defaultBindGroup);
         if (native->pipelineLayout)
             wgpuPipelineLayoutRelease(native->pipelineLayout);
         if (native->bindGroupLayout)
             wgpuBindGroupLayoutRelease(native->bindGroupLayout);
+        native->defaultBindGroup = nullptr;
         native->pipelineLayout = nullptr;
         native->bindGroupLayout = nullptr;
         webgpu.layouts.erase(layout.handle);
@@ -1953,7 +1974,11 @@ void wg_bind_module_compute(rt_module_compute_t& module)
     }
     webgpu.currentComputeModule = &module;
     if (webgpu.computePass)
+    {
         wgpuComputePassEncoderSetPipeline(webgpu.computePass, native->computePipeline);
+        if (native->bindGroup)
+            wgpuComputePassEncoderSetBindGroup(webgpu.computePass, 0, native->bindGroup, 0, nullptr);
+    }
 }
 
 void wg_dispatch_compute(uint32_t groupX, uint32_t groupY, uint32_t groupZ)
@@ -2185,7 +2210,11 @@ void wg_bind_module_render(rt_module_render_t& module)
     }
     webgpu.currentRenderModule = &module;
     if (webgpu.renderPass)
+    {
         wgpuRenderPassEncoderSetPipeline(webgpu.renderPass, native->renderPipeline);
+        if (native->bindGroup)
+            wgpuRenderPassEncoderSetBindGroup(webgpu.renderPass, 0, native->bindGroup, 0, nullptr);
+    }
 }
 
 void wg_set_viewport(float x, float y, float width, float height, float minDepth, float maxDepth)

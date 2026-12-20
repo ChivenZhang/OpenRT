@@ -678,6 +678,8 @@ struct vk_pass_render_native_t
     bool hasStencil = false;
     VkRenderingAttachmentInfo colorAttachments[RT_MAX_COLOR_TEXTURE_NUM] = {};
     VkRenderingAttachmentInfo depthAttachment = {};
+    VkRenderPass legacyRenderPass = nullptr;
+    VkFramebuffer legacyFramebuffer = nullptr;
 };
 
 struct vk_pass_transfer_native_t
@@ -689,6 +691,15 @@ struct vk_staging_t
 {
     VkBuffer buffer = nullptr;
     VkDeviceMemory memory = nullptr;
+};
+
+struct vk_render_pass_cache_t
+{
+    uint32_t colorCount = 0;
+    VkFormat colorFormats[RT_MAX_COLOR_TEXTURE_NUM] = {};
+    VkFormat depthFormat = VK_FORMAT_UNDEFINED;
+    VkFormat stencilFormat = VK_FORMAT_UNDEFINED;
+    VkRenderPass handle = nullptr;
 };
 
 struct vk_native_t
@@ -742,6 +753,10 @@ struct vk_native_t
     std::vector<uint32_t> bindlessBufferFree;
     std::vector<vk_staging_t> pendingStaging;
 
+    bool dynamicRendering = true;
+    std::vector<vk_render_pass_cache_t> renderPassCache;
+    std::vector<VkFramebuffer> pendingFramebuffers;
+
     PFN_vkCmdDrawMeshTasksNV fnDrawMeshTasksNV = nullptr;
     PFN_vkCmdDrawMeshTasksIndirectEXT fnDrawMeshTasksIndirectEXT = nullptr;
 
@@ -786,6 +801,112 @@ struct vk_native_t
     vk_binding_native_t* currentBindingGroup = nullptr;
 
 } static vulkan;
+
+static bool vk_same_render_pass_key(vk_render_pass_cache_t const& item, uint32_t colorCount, VkFormat const* colorFormats, VkFormat depthFormat, VkFormat stencilFormat)
+{
+    if (item.colorCount != colorCount || item.depthFormat != depthFormat || item.stencilFormat != stencilFormat)
+        return false;
+    for (uint32_t i = 0; i < RT_MAX_COLOR_TEXTURE_NUM; ++i)
+    {
+        VkFormat format = (i < colorCount && colorFormats) ? colorFormats[i] : VK_FORMAT_UNDEFINED;
+        if (item.colorFormats[i] != format)
+            return false;
+    }
+    return true;
+}
+
+static VkRenderPass vk_get_render_pass(uint32_t colorCount, VkFormat const* colorFormats, VkFormat depthFormat, VkFormat stencilFormat)
+{
+    for (auto const& item : vulkan.renderPassCache)
+    {
+        if (vk_same_render_pass_key(item, colorCount, colorFormats, depthFormat, stencilFormat))
+            return item.handle;
+    }
+
+    VkAttachmentDescription attachments[RT_MAX_COLOR_TEXTURE_NUM + 1] = {};
+    VkAttachmentReference colorReferences[RT_MAX_COLOR_TEXTURE_NUM] = {};
+    uint32_t attachmentCount = 0;
+    for (uint32_t i = 0; i < colorCount && i < RT_MAX_COLOR_TEXTURE_NUM; ++i)
+    {
+        VkFormat format = colorFormats ? colorFormats[i] : VK_FORMAT_UNDEFINED;
+        if (format == VK_FORMAT_UNDEFINED)
+            return VK_NULL_HANDLE;
+        auto& desc = attachments[attachmentCount];
+        desc.format = format;
+        desc.samples = VK_SAMPLE_COUNT_1_BIT;
+        desc.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        desc.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        desc.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        desc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        desc.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        desc.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colorReferences[i].attachment = attachmentCount;
+        colorReferences[i].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        attachmentCount++;
+    }
+
+    bool hasDepth = (depthFormat != VK_FORMAT_UNDEFINED || stencilFormat != VK_FORMAT_UNDEFINED);
+    VkAttachmentReference depthReference = {};
+    if (hasDepth)
+    {
+        VkFormat dsFormat = depthFormat != VK_FORMAT_UNDEFINED ? depthFormat : stencilFormat;
+        auto& desc = attachments[attachmentCount];
+        desc.format = dsFormat;
+        desc.samples = VK_SAMPLE_COUNT_1_BIT;
+        desc.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        desc.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        desc.stencilLoadOp = stencilFormat != VK_FORMAT_UNDEFINED ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        desc.stencilStoreOp = stencilFormat != VK_FORMAT_UNDEFINED ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        desc.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        desc.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        depthReference.attachment = attachmentCount;
+        depthReference.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        attachmentCount++;
+    }
+
+    VkSubpassDescription subpass = {};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = colorCount;
+    subpass.pColorAttachments = colorCount ? colorReferences : nullptr;
+    subpass.pDepthStencilAttachment = hasDepth ? &depthReference : nullptr;
+
+    VkSubpassDependency dependencies[2] = {};
+    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[0].dstSubpass = 0;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dependencies[0].dstStageMask = dependencies[0].srcStageMask;
+    dependencies[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dependencies[1].srcSubpass = 0;
+    dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[1].srcStageMask = dependencies[0].srcStageMask;
+    dependencies[1].dstStageMask = dependencies[0].srcStageMask;
+    dependencies[1].srcAccessMask = dependencies[0].dstAccessMask;
+    dependencies[1].dstAccessMask = dependencies[0].srcAccessMask;
+
+    VkRenderPassCreateInfo renderPassInfo = {};
+    renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    renderPassInfo.attachmentCount = attachmentCount;
+    renderPassInfo.pAttachments = attachmentCount ? attachments : nullptr;
+    renderPassInfo.subpassCount = 1;
+    renderPassInfo.pSubpasses = &subpass;
+    renderPassInfo.dependencyCount = (uint32_t)std::size(dependencies);
+    renderPassInfo.pDependencies = dependencies;
+
+    VkRenderPass handle = VK_NULL_HANDLE;
+    if (vkCreateRenderPass(vulkan.device, &renderPassInfo, vulkan.allocator, &handle) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+
+    vk_render_pass_cache_t cache = {};
+    cache.colorCount = colorCount;
+    cache.depthFormat = depthFormat;
+    cache.stencilFormat = stencilFormat;
+    for (uint32_t i = 0; i < RT_MAX_COLOR_TEXTURE_NUM; ++i)
+        cache.colorFormats[i] = (i < colorCount && colorFormats) ? colorFormats[i] : VK_FORMAT_UNDEFINED;
+    cache.handle = handle;
+    vulkan.renderPassCache.push_back(cache);
+    return handle;
+}
 
 static uint32_t vk_find_memory_type(uint32_t typeBits, VkMemoryPropertyFlags flags)
 {
@@ -856,7 +977,10 @@ static void vk_suspend_rendering()
     auto* pass = (vk_pass_render_native_t*)vulkan.currentRenderPass->native;
     if (!pass->rendering)
         return;
-    vkCmdEndRendering(vulkan.cmdBuffer);
+    if (vulkan.dynamicRendering)
+        vkCmdEndRendering(vulkan.cmdBuffer);
+    else
+        vkCmdEndRenderPass(vulkan.cmdBuffer);
     pass->rendering = false;
     for (uint32_t i = 0; i < pass->colorCount; ++i)
     {
@@ -991,6 +1115,110 @@ static void vk_begin_rendering()
     {
         if (view->texture && view->handle)
             vk_transition_image(*view->texture, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    }
+
+    if (!vulkan.dynamicRendering)
+    {
+        if (!renderPass->legacyFramebuffer)
+        {
+            VkImageView framebufferAttachments[RT_MAX_COLOR_TEXTURE_NUM + 1] = {};
+            VkFormat colorFormats[RT_MAX_COLOR_TEXTURE_NUM] = {};
+            uint32_t attachmentCount = 0;
+            uint32_t activeColorCount = 0;
+            for (uint32_t i = 0; i < RT_MAX_COLOR_TEXTURE_NUM; ++i)
+            {
+                if (pass.colors[i].texture.format == RT_TEXTURE_NONE)
+                    continue;
+                auto* view = vk_texture_view_native(pass.colors[i].texture);
+                if (!view || !view->texture || !view->handle)
+                    continue;
+                colorFormats[i] = view->texture->format;
+                framebufferAttachments[attachmentCount++] = view->handle;
+                activeColorCount = i + 1;
+            }
+            VkFormat depthFormat = VK_FORMAT_UNDEFINED;
+            VkFormat stencilFormat = VK_FORMAT_UNDEFINED;
+            if (pass.depth.texture.format != RT_TEXTURE_NONE)
+            {
+                auto* view = vk_texture_view_native(pass.depth.texture);
+                if (view && view->texture && view->handle)
+                {
+                    depthFormat = view->texture->format;
+                    if (rt_texture_has_stencil(pass.depth.texture.format))
+                        stencilFormat = depthFormat;
+                    framebufferAttachments[attachmentCount++] = view->handle;
+                }
+            }
+            VkRenderPass legacyPass = vk_get_render_pass(activeColorCount, colorFormats, depthFormat, stencilFormat);
+            if (!legacyPass)
+            {
+                fprintf(stderr, "Vulkan: failed to create render pass");
+                abort();
+            }
+            VkFramebufferCreateInfo framebufferInfo = {};
+            framebufferInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            framebufferInfo.renderPass = legacyPass;
+            framebufferInfo.attachmentCount = attachmentCount;
+            framebufferInfo.pAttachments = attachmentCount ? framebufferAttachments : nullptr;
+            framebufferInfo.width = std::max(1u, renderPass->width);
+            framebufferInfo.height = std::max(1u, renderPass->height);
+            framebufferInfo.layers = 1;
+            VkFramebuffer legacyFramebuffer = VK_NULL_HANDLE;
+            if (vkCreateFramebuffer(vulkan.device, &framebufferInfo, vulkan.allocator, &legacyFramebuffer) != VK_SUCCESS)
+            {
+                fprintf(stderr, "Vulkan: failed to create framebuffer");
+                abort();
+            }
+            renderPass->legacyRenderPass = legacyPass;
+            renderPass->legacyFramebuffer = legacyFramebuffer;
+            vulkan.pendingFramebuffers.push_back(legacyFramebuffer);
+        }
+
+        VkRenderPassBeginInfo beginInfo = {};
+        beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        beginInfo.renderPass = renderPass->legacyRenderPass;
+        beginInfo.framebuffer = renderPass->legacyFramebuffer;
+        beginInfo.renderArea.offset = {0, 0};
+        beginInfo.renderArea.extent = {std::max(1u, renderPass->width), std::max(1u, renderPass->height)};
+        vkCmdBeginRenderPass(vulkan.cmdBuffer, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+        VkClearAttachment clears[RT_MAX_COLOR_TEXTURE_NUM + 1] = {};
+        uint32_t clearCount = 0;
+        uint32_t colorIndex = 0;
+        for (uint32_t i = 0; i < RT_MAX_COLOR_TEXTURE_NUM; ++i)
+        {
+            if (pass.colors[i].texture.format == RT_TEXTURE_NONE)
+                continue;
+            if (!renderPass->colorAttachments[i].imageView)
+                continue;
+            if (renderPass->colorAttachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+            {
+                auto& clear = clears[clearCount++];
+                clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                clear.colorAttachment = colorIndex;
+                clear.clearValue = renderPass->colorAttachments[i].clearValue;
+                renderPass->colorAttachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            }
+            colorIndex++;
+        }
+        if (renderPass->hasDepth && renderPass->depthAttachment.imageView && renderPass->depthAttachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+        {
+            auto& clear = clears[clearCount++];
+            clear.aspectMask = renderPass->hasStencil ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_DEPTH_BIT;
+            clear.colorAttachment = 0;
+            clear.clearValue = renderPass->depthAttachment.clearValue;
+            renderPass->depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        }
+        if (clearCount)
+        {
+            VkClearRect clearRect = {};
+            clearRect.rect = beginInfo.renderArea;
+            clearRect.baseArrayLayer = 0;
+            clearRect.layerCount = 1;
+            vkCmdClearAttachments(vulkan.cmdBuffer, clearCount, clears, 1, &clearRect);
+        }
+        renderPass->rendering = true;
+        return;
     }
 
     VkRenderingInfo renderingInfo = {};
@@ -1211,6 +1439,8 @@ static void vk_release_bindless_buffer(vk_buffer_native_t& native)
 
 static void vk_init_bindless()
 {
+    if (!vulkan.dynamicRendering)
+        return;
     VkPhysicalDeviceDescriptorIndexingProperties indexing = {};
     indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
     VkPhysicalDeviceProperties2 props = {};
@@ -1453,15 +1683,26 @@ void vk_load_library(VkInstance instance, VkPhysicalDevice physical, VkDevice de
     vulkan.cmdBuffer = cmdbuf;
     vkGetPhysicalDeviceMemoryProperties(vulkan.physicalDevice, &vulkan.memProps);
 
+    VkPhysicalDeviceProperties baseProps = {};
+    vkGetPhysicalDeviceProperties(vulkan.physicalDevice, &baseProps);
+    vulkan.dynamicRendering = baseProps.apiVersion >= VK_API_VERSION_1_3;
+
     VkPhysicalDeviceDriverProperties driverProps = {};
     driverProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
     VkPhysicalDeviceMeshShaderPropertiesNV meshProps = {};
     meshProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_NV;
-    meshProps.pNext = &driverProps;
     VkPhysicalDeviceProperties2 props2 = {};
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    props2.pNext = &meshProps;
-    vkGetPhysicalDeviceProperties2(vulkan.physicalDevice, &props2);
+    if (vulkan.dynamicRendering)
+    {
+        meshProps.pNext = &driverProps;
+        props2.pNext = &meshProps;
+        vkGetPhysicalDeviceProperties2(vulkan.physicalDevice, &props2);
+    }
+    else
+    {
+        props2.properties = baseProps;
+    }
     uint32_t apiMajor = VK_VERSION_MAJOR(props2.properties.apiVersion);
     uint32_t apiMinor = VK_VERSION_MINOR(props2.properties.apiVersion);
     uint32_t apiPatch = VK_VERSION_PATCH(props2.properties.apiVersion);
@@ -1566,11 +1807,18 @@ void vk_load_library(VkInstance instance, VkPhysicalDevice physical, VkDevice de
     if (vulkan.physicalDevice)
     {
         VkPhysicalDeviceDescriptorIndexingProperties indexing = {};
-        indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
         VkPhysicalDeviceProperties2 props = {};
         props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        props.pNext = &indexing;
-        vkGetPhysicalDeviceProperties2(vulkan.physicalDevice, &props);
+        if (vulkan.dynamicRendering)
+        {
+            indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+            props.pNext = &indexing;
+            vkGetPhysicalDeviceProperties2(vulkan.physicalDevice, &props);
+        }
+        else
+        {
+            props.properties = baseProps;
+        }
         VkPhysicalDeviceLimits const& device = props.properties.limits;
         limits.max_texture_dimension_1d = device.maxImageDimension1D;
         limits.max_texture_dimension_2d = device.maxImageDimension2D;
@@ -1617,6 +1865,12 @@ void vk_unload_library()
     vkDeviceWaitIdle(vulkan.device);
     vkResetCommandBuffer(vulkan.cmdBuffer, 0);
     vk_flush_staging();
+    for (auto framebuffer : vulkan.pendingFramebuffers)
+    {
+        if (framebuffer)
+            vkDestroyFramebuffer(vulkan.device, framebuffer, vulkan.allocator);
+    }
+    vulkan.pendingFramebuffers.clear();
 
     for (auto& item : vulkan.modules)
     {
@@ -1629,6 +1883,12 @@ void vk_unload_library()
         if (module.pipeline) vkDestroyPipeline(vulkan.device, module.pipeline, vulkan.allocator);
     }
     vulkan.modules.clear();
+    for (auto& renderPass : vulkan.renderPassCache)
+    {
+        if (renderPass.handle)
+            vkDestroyRenderPass(vulkan.device, renderPass.handle, vulkan.allocator);
+    }
+    vulkan.renderPassCache.clear();
 
     for (auto& item : vulkan.bindings)
     {
@@ -2822,7 +3082,21 @@ rt_module_render_t vk_create_module_render(rt_module_render_info_t const& info)
 
     VkGraphicsPipelineCreateInfo pipelineInfo = {};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipelineInfo.pNext = &renderingInfo;
+    if (vulkan.dynamicRendering)
+    {
+        pipelineInfo.pNext = &renderingInfo;
+    }
+    else
+    {
+        VkRenderPass legacyPass = vk_get_render_pass(colorCount, colorFormats, depthStencilFormat, stencilEnabled ? depthStencilFormat : VK_FORMAT_UNDEFINED);
+        if (!legacyPass)
+        {
+            result.native = &native;
+            vk_destroy_module_native(handle, result.native);
+            return {};
+        }
+        pipelineInfo.renderPass = legacyPass;
+    }
     pipelineInfo.stageCount = shaderCount;
     pipelineInfo.pStages = stages;
     pipelineInfo.pVertexInputState = native.vshader ? &vertexInput : nullptr;
@@ -3160,6 +3434,7 @@ void vk_end_render(rt_pass_render_t& pass)
         fprintf(stderr, "Pipeline not begin");
         abort();
     }
+    vk_suspend_rendering();
 
     for (auto& color : pass.colors)
         if (auto* view = vk_texture_view_native(color.texture))
@@ -3797,6 +4072,12 @@ void vk_submit()
     vkQueueSubmit(vulkan.queue, 1, &submitInfo, VK_NULL_HANDLE);
     vkQueueWaitIdle(vulkan.queue);
     vk_flush_staging();
+    for (auto framebuffer : vulkan.pendingFramebuffers)
+    {
+        if (framebuffer)
+            vkDestroyFramebuffer(vulkan.device, framebuffer, vulkan.allocator);
+    }
+    vulkan.pendingFramebuffers.clear();
     vkResetCommandBuffer(vulkan.cmdBuffer, 0);
 }
 

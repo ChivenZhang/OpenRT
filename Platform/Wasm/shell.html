@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>C++ OpenRT - Wasm - WebGPU</title>
+  <style>
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #111;
+    }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #canvas {
+      width: 600px;
+      height: 600px;
+      max-width: 100vw;
+      max-height: 100vh;
+      background: #000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" width="600" height="600" oncontextmenu="event.preventDefault()"></canvas>
+  {{{ SCRIPT }}}
+</body>
+</html>
