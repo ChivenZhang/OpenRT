@@ -7,7 +7,12 @@
       "binaryDir": "${sourceDir}/Output/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "OPENGL_IMPLEMENTATION": "ON",
+        "VULKAN_IMPLEMENTATION": "ON",
+        "DIRECTX_IMPLEMENTATION": "ON",
+        "METAL_IMPLEMENTATION": "OFF",
+        "WEBGPU_IMPLEMENTATION": "OFF"
       }
     },
     {
@@ -16,7 +21,12 @@
       "binaryDir": "${sourceDir}/Output/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "OPENGL_IMPLEMENTATION": "ON",
+        "VULKAN_IMPLEMENTATION": "ON",
+        "DIRECTX_IMPLEMENTATION": "ON",
+        "METAL_IMPLEMENTATION": "OFF",
+        "WEBGPU_IMPLEMENTATION": "OFF"
       }
     },
     {
@@ -27,7 +37,12 @@
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_TARGET_TRIPLET": "wasm32-emscripten",
-        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "$env{EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake"
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "$env{EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake",
+        "OPENGL_IMPLEMENTATION": "OFF",
+        "VULKAN_IMPLEMENTATION": "OFF",
+        "DIRECTX_IMPLEMENTATION": "OFF",
+        "METAL_IMPLEMENTATION": "OFF",
+        "WEBGPU_IMPLEMENTATION": "ON"
       }
     }
   ]

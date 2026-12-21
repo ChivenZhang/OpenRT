@@ -234,13 +234,19 @@ rt_mesh_t rt_create_mesh_screen()
         +3.0f, -1.0f, 0.0f,
         -1.0f, +3.0f, 0.0f,
     };
+    const float normals[]
+    {
+        0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 1.0f,
+    };
     const float uvs[]
     {
         0.0f, 0.0f,
         2.0f, 0.0f,
         0.0f, 2.0f,
     };
-    return rt_create_mesh(points, nullptr, uvs, 3, nullptr, 0);
+    return rt_create_mesh(points, normals, uvs, 3, nullptr, 0);
 }
 
 #include <vector>

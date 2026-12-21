@@ -15,20 +15,28 @@ else()
 endif()
 
 # add_definitions(-DOPENRT_STATIC)
-add_definitions(-DVULKAN_FLIPPING_VIEWPORT)
 
-if(APPLE)
-add_definitions(-DMETAL_IMPLEMENTATION)
-add_definitions(-DVULKAN_IMPLEMENTATION)
-elseif(WIN32)
-add_definitions(-DOPENGL_IMPLEMENTATION)
-add_definitions(-DVULKAN_IMPLEMENTATION)
-add_definitions(-DDIRECTX_IMPLEMENTATION)
-elseif(EMSCRIPTEN)
-add_definitions(-DWEBGPU_IMPLEMENTATION)
-else()
-add_definitions(-DOPENGL_IMPLEMENTATION)
-add_definitions(-DVULKAN_IMPLEMENTATION)
+option(OPENGL_IMPLEMENTATION "Enable OpenGL rendering backend" OFF)
+option(VULKAN_IMPLEMENTATION "Enable Vulkan rendering backend" OFF)
+option(DIRECTX_IMPLEMENTATION "Enable DirectX rendering backend" OFF)
+option(METAL_IMPLEMENTATION "Enable Metal rendering backend" OFF)
+option(WEBGPU_IMPLEMENTATION "Enable WebGPU rendering backend" OFF)
+
+if(OPENGL_IMPLEMENTATION)
+    add_definitions(-DOPENGL_IMPLEMENTATION)
+endif()
+if(VULKAN_IMPLEMENTATION)
+    add_definitions(-DVULKAN_IMPLEMENTATION)
+    add_definitions(-DVULKAN_FLIPPING_VIEWPORT)
+endif()
+if(DIRECTX_IMPLEMENTATION)
+    add_definitions(-DDIRECTX_IMPLEMENTATION)
+endif()
+if(METAL_IMPLEMENTATION)
+    add_definitions(-DMETAL_IMPLEMENTATION)
+endif()
+if(WEBGPU_IMPLEMENTATION)
+    add_definitions(-DWEBGPU_IMPLEMENTATION)
 endif()
 
 add_library(OpenRT STATIC
@@ -42,24 +50,30 @@ add_library(OpenRT STATIC
 target_compile_definitions(OpenRT PUBLIC OPENRT_EXPORTS)
 find_package(Stb REQUIRED)
 target_include_directories(OpenRT PRIVATE ${Stb_INCLUDE_DIR})
-if(EMSCRIPTEN)
-target_compile_options(OpenRT PRIVATE "SHELL:--use-port=emdawnwebgpu")
-else()
-find_package(GLEW CONFIG REQUIRED)
-target_link_libraries(OpenRT PRIVATE GLEW::GLEW)
-find_package(Vulkan REQUIRED)
-target_link_libraries(OpenRT PRIVATE Vulkan::Vulkan)
-if(WIN32)
-target_link_libraries(OpenRT PRIVATE d3d12 dxgi)
+
+if(OPENGL_IMPLEMENTATION AND NOT EMSCRIPTEN AND NOT ANDROID)
+    find_package(GLEW CONFIG REQUIRED)
+    target_link_libraries(OpenRT PRIVATE GLEW::GLEW)
 endif()
-if(APPLE)
-target_include_directories(OpenRT PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/metal-cpp)
-target_link_libraries(OpenRT PRIVATE "-framework Metal" "-framework MetalKit" "-framework AppKit" "-framework Foundation" "-framework QuartzCore")
+if(VULKAN_IMPLEMENTATION)
+    find_package(Vulkan REQUIRED)
+    target_link_libraries(OpenRT PRIVATE Vulkan::Vulkan)
 endif()
+if(DIRECTX_IMPLEMENTATION AND WIN32)
+    target_link_libraries(OpenRT PRIVATE d3d12 dxgi)
+endif()
+if(METAL_IMPLEMENTATION AND APPLE)
+    target_include_directories(OpenRT PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/metal-cpp)
+    target_link_libraries(OpenRT PRIVATE "-framework Metal" "-framework MetalKit" "-framework AppKit" "-framework Foundation" "-framework QuartzCore")
+endif()
+if(WEBGPU_IMPLEMENTATION AND EMSCRIPTEN)
+    target_compile_options(OpenRT PRIVATE "SHELL:--use-port=emdawnwebgpu")
 endif()
 
-if(NOT EMSCRIPTEN)
+if(NOT EMSCRIPTEN AND NOT ANDROID)
 #=======================OpenGL==========================
+
+if(OPENGL_IMPLEMENTATION)
 
 add_executable(OpenGL-Default Example/OpenGL/Default.cpp)
 add_dependencies(OpenGL-Default OpenRT)
@@ -109,7 +123,11 @@ target_link_libraries(OpenGL-Instance PRIVATE SDL3::SDL3)
 find_package(glm CONFIG REQUIRED)
 target_link_libraries(OpenGL-Instance PRIVATE glm::glm)
 
+endif()
+
 #=======================Vulkan==========================
+
+if(VULKAN_IMPLEMENTATION)
 
 add_executable(Vulkan-Default Example/Vulkan/Default.cpp)
 add_dependencies(Vulkan-Default OpenRT)
@@ -145,9 +163,11 @@ find_package(glm CONFIG REQUIRED)
 target_link_libraries(Vulkan-Instance PRIVATE glm::glm)
 target_link_libraries(Vulkan-Instance PRIVATE Vulkan::Vulkan)
 
+endif()
+
 #=======================DirectX==========================
 
-if(WIN32)
+if(DIRECTX_IMPLEMENTATION AND WIN32)
 add_executable(DirectX-Default Example/DirectX/Default.cpp)
 add_dependencies(DirectX-Default OpenRT)
 target_link_libraries(DirectX-Default PRIVATE OpenRT)
@@ -185,8 +205,7 @@ endif()
 
 #=======================Metal==========================
 
-if(APPLE)
-target_compile_definitions(OpenRT PRIVATE METAL_IMPLEMENTATION)
+if(METAL_IMPLEMENTATION AND APPLE)
 add_executable(Metal-Default Example/Metal/Default.cpp)
 add_dependencies(Metal-Default OpenRT)
 target_compile_definitions(Metal-Default PRIVATE METAL_IMPLEMENTATION)
@@ -233,7 +252,7 @@ endif()
 
 #=======================WebGPU==========================
 
-if(EMSCRIPTEN)
+if(EMSCRIPTEN AND WEBGPU_IMPLEMENTATION)
 add_executable(WebGPU-Default Example/WebGPU/Default.cpp)
 add_dependencies(WebGPU-Default OpenRT)
 target_compile_definitions(WebGPU-Default PRIVATE WEBGPU_IMPLEMENTATION)

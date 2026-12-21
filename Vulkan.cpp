@@ -188,7 +188,7 @@ static VkImageUsageFlags rt_to_vk_image_usage(rt_texture_usages_t usages, rt_tex
 
 static VkBufferUsageFlags rt_to_vk_buffer_usage(uint32_t usage)
 {
-    VkBufferUsageFlags flags = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBufferUsageFlags flags = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     if (usage & RT_BUFFER_USAGE_INDEX) flags |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     if (usage & RT_BUFFER_USAGE_VERTEX) flags |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     if (usage & RT_BUFFER_USAGE_UNIFORM) flags |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
@@ -247,12 +247,10 @@ static VkFormat rt_to_vk_vertex_format(rt_vertex_format_t format)
 }
 
 static VkShaderStageFlags const vk_default_shader_stages =
-    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT |
-    VK_SHADER_STAGE_TASK_BIT_NV | VK_SHADER_STAGE_MESH_BIT_NV;
+    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 
 static VkPipelineStageFlags const vk_default_shader_pipeline_stages =
-    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-    VK_PIPELINE_STAGE_TASK_SHADER_BIT_NV | VK_PIPELINE_STAGE_MESH_SHADER_BIT_NV;
+    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 
 static VkShaderStageFlags vk_shader_stages(rt_stages_t stages)
 {
@@ -260,8 +258,6 @@ static VkShaderStageFlags vk_shader_stages(rt_stages_t stages)
     if (stages & RT_STAGE_VERTEX) flags |= VK_SHADER_STAGE_VERTEX_BIT;
     if (stages & RT_STAGE_FRAGMENT) flags |= VK_SHADER_STAGE_FRAGMENT_BIT;
     if (stages & RT_STAGE_COMPUTE) flags |= VK_SHADER_STAGE_COMPUTE_BIT;
-    if (stages & RT_STAGE_TASK) flags |= VK_SHADER_STAGE_TASK_BIT_NV;
-    if (stages & RT_STAGE_MESH) flags |= VK_SHADER_STAGE_MESH_BIT_NV;
     return flags ? flags : vk_default_shader_stages;
 }
 
@@ -627,6 +623,7 @@ struct vk_layout_native_t
     VkDescriptorType types[RT_MAX_BINDING_HANDLE_NUM] = {};
     uint32_t bindings[RT_MAX_BINDING_HANDLE_NUM] = {};
     uint32_t entryIndex[RT_MAX_BINDING_HANDLE_NUM] = {};
+    uint32_t samplerEntryIndex[RT_MAX_BINDING_HANDLE_NUM] = {};
     uint32_t count = 0;
 };
 
@@ -743,6 +740,7 @@ struct vk_native_t
     VkImage bindlessTextureImage = nullptr;
     VkDeviceMemory bindlessTextureMemory = nullptr;
     VkImageView bindlessTexturePlaceholder = nullptr;
+    VkSampler bindlessSampler = nullptr;
     VkBuffer bindlessBuffer = nullptr;
     VkDeviceMemory bindlessBufferMemory = nullptr;
     uint32_t bindlessTextureCapacity = 0;
@@ -754,6 +752,7 @@ struct vk_native_t
     std::vector<vk_staging_t> pendingStaging;
 
     bool dynamicRendering = true;
+    bool descriptorIndexing = false;
     std::vector<vk_render_pass_cache_t> renderPassCache;
     std::vector<VkFramebuffer> pendingFramebuffers;
 
@@ -789,6 +788,8 @@ struct vk_native_t
     } currentBinding[RT_MAX_BINDING_HANDLE_NUM] = {};
 
     rt_module_type_t currentPassType = RT_MODULE_NONE;
+    bool cmdRecording = false;
+    std::vector<VkDescriptorSet> pendingDescriptorSets;
     union
     {
         void* currentPipeline = nullptr;
@@ -967,6 +968,19 @@ static bool vk_create_staging(VkDeviceSize size, vk_staging_t& staging, void** m
         if (vkMapMemory(vulkan.device, staging.memory, 0, size, 0, mapped) != VK_SUCCESS)
             return false;
     }
+    return true;
+}
+
+static bool vk_ensure_recording()
+{
+    if (vulkan.cmdRecording)
+        return true;
+    VkCommandBufferBeginInfo beginInfo = {};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(vulkan.cmdBuffer, &beginInfo) != VK_SUCCESS)
+        return false;
+    vulkan.cmdRecording = true;
     return true;
 }
 
@@ -1274,8 +1288,11 @@ static VkShaderModule vk_create_shader_module(const char* spirv, uint32_t length
     createInfo.codeSize = length;
     createInfo.pCode = reinterpret_cast<const uint32_t*>(spirv);
     VkShaderModule module = nullptr;
-    if (vkCreateShaderModule(vulkan.device, &createInfo, vulkan.allocator, &module) != VK_SUCCESS)
+    VkResult result = vkCreateShaderModule(vulkan.device, &createInfo, vulkan.allocator, &module);
+    if (result != VK_SUCCESS)
+    {
         return nullptr;
+    }
     return module;
 }
 
@@ -1327,6 +1344,8 @@ static void vk_destroy_bindless()
             vkDestroyDescriptorSetLayout(vulkan.device, vulkan.bindlessLayout, vulkan.allocator);
         if (vulkan.bindlessTexturePlaceholder)
             vkDestroyImageView(vulkan.device, vulkan.bindlessTexturePlaceholder, vulkan.allocator);
+        if (vulkan.bindlessSampler)
+            vkDestroySampler(vulkan.device, vulkan.bindlessSampler, vulkan.allocator);
         if (vulkan.bindlessTextureImage)
             vkDestroyImage(vulkan.device, vulkan.bindlessTextureImage, vulkan.allocator);
         if (vulkan.bindlessTextureMemory)
@@ -1340,6 +1359,7 @@ static void vk_destroy_bindless()
     vulkan.bindlessLayout = nullptr;
     vulkan.bindlessSet = nullptr;
     vulkan.bindlessTexturePlaceholder = nullptr;
+    vulkan.bindlessSampler = nullptr;
     vulkan.bindlessTextureImage = nullptr;
     vulkan.bindlessTextureMemory = nullptr;
     vulkan.bindlessBuffer = nullptr;
@@ -1439,7 +1459,7 @@ static void vk_release_bindless_buffer(vk_buffer_native_t& native)
 
 static void vk_init_bindless()
 {
-    if (!vulkan.dynamicRendering)
+    if (!vulkan.descriptorIndexing)
         return;
     VkPhysicalDeviceDescriptorIndexingProperties indexing = {};
     indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
@@ -1450,83 +1470,46 @@ static void vk_init_bindless()
     uint32_t textureLimit = indexing.maxDescriptorSetUpdateAfterBindSampledImages;
     if (textureLimit < 2) return;
     uint32_t count = textureLimit > 65536u ? 65536u : textureLimit;
-    uint32_t bufferLimit = indexing.maxDescriptorSetUpdateAfterBindStorageBuffers;
-    uint32_t bufferCount = bufferLimit < 2 ? 0u : (bufferLimit > 65536u ? 65536u : bufferLimit);
-    if (bufferCount >= 2)
-    {
-        uint32_t shared = textureLimit < bufferLimit ? textureLimit : bufferLimit;
-        if (shared > 131072u) shared = 131072u;
-        if (shared < 4)
-            bufferCount = 0;
-        else
-        {
-            count = shared / 2;
-            bufferCount = shared - count;
-        }
-    }
 
-    VkDescriptorType mutableTypes[] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
-    VkMutableDescriptorTypeListEXT typeList = {};
-    typeList.descriptorTypeCount = 2;
-    typeList.pDescriptorTypes = mutableTypes;
-    VkMutableDescriptorTypeCreateInfoEXT mutableInfo = {};
-    mutableInfo.sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT;
-    mutableInfo.mutableDescriptorTypeListCount = 1;
-    mutableInfo.pMutableDescriptorTypeLists = &typeList;
-
-    VkDescriptorSetLayoutBinding bindings[1] = {};
-    VkDescriptorBindingFlags bindingFlags[1] = {};
-    bindings[0].binding = 2;
+    VkDescriptorSetLayoutBinding bindings[2] = {};
+    VkDescriptorBindingFlags bindingFlags[2] = {};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    bindings[0].descriptorCount = 1;
     bindings[0].stageFlags = VK_SHADER_STAGE_ALL;
-    bindingFlags[0] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
-    bool mutableHeap = bufferCount >= 2;
-    if (mutableHeap)
-    {
-        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
-        bindings[0].descriptorCount = count + bufferCount;
-    }
-    else
-    {
-        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        bindings[0].descriptorCount = count;
-        bufferCount = 0;
-    }
+    bindingFlags[0] = 0;
+    bindings[1].binding = 2;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    bindings[1].descriptorCount = count;
+    bindings[1].stageFlags = VK_SHADER_STAGE_ALL;
+    bindingFlags[1] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
 
     VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo = {};
     flagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-    flagsInfo.pNext = mutableHeap ? &mutableInfo : nullptr;
-    flagsInfo.bindingCount = 1;
+    flagsInfo.bindingCount = 2;
     flagsInfo.pBindingFlags = bindingFlags;
     VkDescriptorSetLayoutCreateInfo layoutInfo = {};
     layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     layoutInfo.pNext = &flagsInfo;
     layoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-    layoutInfo.bindingCount = 1;
+    layoutInfo.bindingCount = 2;
     layoutInfo.pBindings = bindings;
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     if (vkCreateDescriptorSetLayout(vulkan.device, &layoutInfo, vulkan.allocator, &layout) != VK_SUCCESS)
         layout = VK_NULL_HANDLE;
-    if (!layout && mutableHeap)
-    {
-        bufferCount = 0;
-        mutableHeap = false;
-        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        bindings[0].descriptorCount = count;
-        flagsInfo.pNext = nullptr;
-        if (vkCreateDescriptorSetLayout(vulkan.device, &layoutInfo, vulkan.allocator, &layout) != VK_SUCCESS)
-            layout = VK_NULL_HANDLE;
-    }
     if (!layout) return;
     vulkan.bindlessLayout = layout;
 
-    VkDescriptorPoolSize poolSizes[1] = {};
-    poolSizes[0].type = mutableHeap ? VK_DESCRIPTOR_TYPE_MUTABLE_EXT : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    poolSizes[0].descriptorCount = mutableHeap ? count + bufferCount : count;
+    VkDescriptorPoolSize poolSizes[2] = {};
+    poolSizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLER;
+    poolSizes[0].descriptorCount = 1;
+    poolSizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    poolSizes[1].descriptorCount = count;
     VkDescriptorPoolCreateInfo poolInfo = {};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     poolInfo.maxSets = 1;
-    poolInfo.poolSizeCount = 1;
+    poolInfo.poolSizeCount = 2;
     poolInfo.pPoolSizes = poolSizes;
     if (vkCreateDescriptorPool(vulkan.device, &poolInfo, vulkan.allocator, &vulkan.bindlessPool) != VK_SUCCESS)
     {
@@ -1544,6 +1527,32 @@ static void vk_init_bindless()
         vk_destroy_bindless();
         return;
     }
+
+    VkSamplerCreateInfo samplerInfo = {};
+    samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerInfo.magFilter = VK_FILTER_LINEAR;
+    samplerInfo.minFilter = VK_FILTER_LINEAR;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.maxAnisotropy = 1.0f;
+    samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
+    if (vkCreateSampler(vulkan.device, &samplerInfo, vulkan.allocator, &vulkan.bindlessSampler) != VK_SUCCESS)
+    {
+        vk_destroy_bindless();
+        return;
+    }
+    VkDescriptorImageInfo samplerImage = {};
+    samplerImage.sampler = vulkan.bindlessSampler;
+    VkWriteDescriptorSet samplerWrite = {};
+    samplerWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    samplerWrite.dstSet = vulkan.bindlessSet;
+    samplerWrite.dstBinding = 0;
+    samplerWrite.descriptorCount = 1;
+    samplerWrite.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    samplerWrite.pImageInfo = &samplerImage;
+    vkUpdateDescriptorSets(vulkan.device, 1, &samplerWrite, 0, nullptr);
 
     VkImageCreateInfo imageInfo = {};
     imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -1614,35 +1623,9 @@ static void vk_init_bindless()
     vkQueueWaitIdle(vulkan.queue);
     vkResetCommandBuffer(vulkan.cmdBuffer, 0);
 
-    if (bufferCount >= 2)
-    {
-        VkBufferCreateInfo bufferInfo = {};
-        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bufferInfo.size = 256;
-        bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        if (vkCreateBuffer(vulkan.device, &bufferInfo, vulkan.allocator, &vulkan.bindlessBuffer) != VK_SUCCESS)
-        {
-            vk_destroy_bindless();
-            return;
-        }
-        VkMemoryRequirements bufferReq = {};
-        vkGetBufferMemoryRequirements(vulkan.device, vulkan.bindlessBuffer, &bufferReq);
-        VkMemoryAllocateInfo bufferMem = {};
-        bufferMem.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        bufferMem.allocationSize = bufferReq.size;
-        bufferMem.memoryTypeIndex = vk_find_memory_type(bufferReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (vkAllocateMemory(vulkan.device, &bufferMem, vulkan.allocator, &vulkan.bindlessBufferMemory) != VK_SUCCESS ||
-            vkBindBufferMemory(vulkan.device, vulkan.bindlessBuffer, vulkan.bindlessBufferMemory, 0) != VK_SUCCESS)
-        {
-            vk_destroy_bindless();
-            return;
-        }
-    }
-
     vulkan.bindlessTextureCapacity = count;
     vulkan.bindlessTextureCursor = 1;
-    vulkan.bindlessBufferCapacity = bufferCount;
+    vulkan.bindlessBufferCapacity = 0;
     vulkan.bindlessBufferCursor = count + 1;
 }
 
@@ -1686,6 +1669,40 @@ void vk_load_library(VkInstance instance, VkPhysicalDevice physical, VkDevice de
     VkPhysicalDeviceProperties baseProps = {};
     vkGetPhysicalDeviceProperties(vulkan.physicalDevice, &baseProps);
     vulkan.dynamicRendering = baseProps.apiVersion >= VK_API_VERSION_1_3;
+    vulkan.descriptorIndexing = false;
+    {
+        bool supported = baseProps.apiVersion >= VK_API_VERSION_1_2;
+        if (!supported)
+        {
+            uint32_t extensionCount = 0;
+            vkEnumerateDeviceExtensionProperties(vulkan.physicalDevice, nullptr, &extensionCount, nullptr);
+            std::vector<VkExtensionProperties> extensions(extensionCount);
+            if (extensionCount)
+                vkEnumerateDeviceExtensionProperties(vulkan.physicalDevice, nullptr, &extensionCount, extensions.data());
+            for (auto const& extension : extensions)
+            {
+                if (std::strcmp(extension.extensionName, "VK_EXT_descriptor_indexing") == 0)
+                {
+                    supported = true;
+                    break;
+                }
+            }
+        }
+        if (supported)
+        {
+            VkPhysicalDeviceDescriptorIndexingFeatures indexingFeatures = {};
+            indexingFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+            VkPhysicalDeviceFeatures2 featureQuery = {};
+            featureQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            featureQuery.pNext = &indexingFeatures;
+            vkGetPhysicalDeviceFeatures2(vulkan.physicalDevice, &featureQuery);
+            vulkan.descriptorIndexing =
+                indexingFeatures.runtimeDescriptorArray &&
+                indexingFeatures.shaderSampledImageArrayNonUniformIndexing &&
+                indexingFeatures.descriptorBindingSampledImageUpdateAfterBind &&
+                indexingFeatures.descriptorBindingPartiallyBound;
+        }
+    }
 
     VkPhysicalDeviceDriverProperties driverProps = {};
     driverProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
@@ -1716,17 +1733,17 @@ void vk_load_library(VkInstance instance, VkPhysicalDevice physical, VkDevice de
     fflush(stdout);
 
     VkDescriptorPoolSize poolSizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 256},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 256},
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256},
-        {VK_DESCRIPTOR_TYPE_SAMPLER, 256},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256}
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4096},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 4096},
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096},
+        {VK_DESCRIPTOR_TYPE_SAMPLER, 4096},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4096}
     };
     VkDescriptorPoolCreateInfo descriptorPoolInfo = {};
     descriptorPoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     descriptorPoolInfo.poolSizeCount = (uint32_t)std::size(poolSizes);
     descriptorPoolInfo.pPoolSizes = poolSizes;
-    descriptorPoolInfo.maxSets = 256;
+    descriptorPoolInfo.maxSets = 4096;
     descriptorPoolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     vkCreateDescriptorPool(vulkan.device, &descriptorPoolInfo, vulkan.allocator, &vulkan.descriptorPool);
 
@@ -1809,7 +1826,7 @@ void vk_load_library(VkInstance instance, VkPhysicalDevice physical, VkDevice de
         VkPhysicalDeviceDescriptorIndexingProperties indexing = {};
         VkPhysicalDeviceProperties2 props = {};
         props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        if (vulkan.dynamicRendering)
+        if (vulkan.descriptorIndexing)
         {
             indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
             props.pNext = &indexing;
@@ -1893,9 +1910,14 @@ void vk_unload_library()
     for (auto& item : vulkan.bindings)
     {
         if (item.second.set && vulkan.descriptorPool)
-            vkFreeDescriptorSets(vulkan.device, vulkan.descriptorPool, 1, &item.second.set);
+            vulkan.pendingDescriptorSets.push_back(item.second.set);
     }
     vulkan.bindings.clear();
+    if (!vulkan.pendingDescriptorSets.empty())
+    {
+        vkFreeDescriptorSets(vulkan.device, vulkan.descriptorPool, (uint32_t)vulkan.pendingDescriptorSets.size(), vulkan.pendingDescriptorSets.data());
+        vulkan.pendingDescriptorSets.clear();
+    }
     vulkan.currentBindingGroup = nullptr;
 
     for (auto& item : vulkan.layouts)
@@ -2103,35 +2125,14 @@ rt_buffer_t vk_create_buffer(rt_buffer_info_t const& info)
             if (info.usages & RT_BUFFER_USAGE_BINDLESS)
             {
                 bool immediate = vulkan.currentPassType == RT_MODULE_NONE;
-                if (immediate)
+                if (immediate && !vk_ensure_recording())
                 {
-                    VkCommandBufferBeginInfo beginInfo = {};
-                    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                    if (vkBeginCommandBuffer(vulkan.cmdBuffer, &beginInfo) != VK_SUCCESS)
-                    {
-                        fprintf(stderr, "Vulkan: failed to begin command buffer");
-                        abort();
-                    }
+                    fprintf(stderr, "Vulkan: failed to begin command buffer");
+                    abort();
                 }
                 vk_transition_buffer(native,
                     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-                if (immediate)
-                {
-                    if (vkEndCommandBuffer(vulkan.cmdBuffer) != VK_SUCCESS)
-                    {
-                        fprintf(stderr, "Vulkan: failed to end command buffer");
-                        abort();
-                    }
-                    VkSubmitInfo submitInfo = {};
-                    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                    submitInfo.commandBufferCount = 1;
-                    submitInfo.pCommandBuffers = &vulkan.cmdBuffer;
-                    vkQueueSubmit(vulkan.queue, 1, &submitInfo, VK_NULL_HANDLE);
-                    vkQueueWaitIdle(vulkan.queue);
-                    vkResetCommandBuffer(vulkan.cmdBuffer, 0);
-                }
             }
         }
         else
@@ -2143,16 +2144,10 @@ rt_buffer_t vk_create_buffer(rt_buffer_info_t const& info)
                 std::memcpy(stagingPtr, info.data, info.size);
                 vkUnmapMemory(vulkan.device, staging.memory);
                 bool immediate = vulkan.currentPassType == RT_MODULE_NONE;
-                if (immediate)
+                if (immediate && !vk_ensure_recording())
                 {
-                    VkCommandBufferBeginInfo beginInfo = {};
-                    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                    if (vkBeginCommandBuffer(vulkan.cmdBuffer, &beginInfo) != VK_SUCCESS)
-                    {
-                        fprintf(stderr, "Vulkan: failed to begin command buffer");
-                        abort();
-                    }
+                    fprintf(stderr, "Vulkan: failed to begin command buffer");
+                    abort();
                 }
                 vk_transition_buffer(native, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
                 VkBufferCopy region = {0, 0, info.size};
@@ -2163,22 +2158,6 @@ rt_buffer_t vk_create_buffer(rt_buffer_info_t const& info)
                     vk_transition_buffer(native,
                         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-                }
-                if (immediate)
-                {
-                    if (vkEndCommandBuffer(vulkan.cmdBuffer) != VK_SUCCESS)
-                    {
-                        fprintf(stderr, "Vulkan: failed to end command buffer");
-                        abort();
-                    }
-                    VkSubmitInfo submitInfo = {};
-                    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                    submitInfo.commandBufferCount = 1;
-                    submitInfo.pCommandBuffers = &vulkan.cmdBuffer;
-                    vkQueueSubmit(vulkan.queue, 1, &submitInfo, VK_NULL_HANDLE);
-                    vkQueueWaitIdle(vulkan.queue);
-                    vk_flush_staging();
-                    vkResetCommandBuffer(vulkan.cmdBuffer, 0);
                 }
             }
         }
@@ -2276,9 +2255,13 @@ rt_texture_t vk_create_texture(rt_texture_info_t const& info)
     native.usages = info.usages;
     native.target = info.target;
     native.aspect = vk_format_aspect(native.format);
-    native.extent = {info.width, info.height, info.depth ? info.depth : 1};
+    native.extent = {info.width, info.height, 1};
     native.layers = 1;
     native.levels = 1;
+    if (info.target == RT_TEXTURE_3D)
+        native.extent.depth = info.depth ? info.depth : 1;
+    else if (info.target == RT_TEXTURE_2D_ARRAY)
+        native.layers = info.depth ? info.depth : 1;
     if (rt_has_mipmap_filter(info.min_filter))
     {
         uint32_t maxDim = std::max(info.width, info.height);
@@ -2301,11 +2284,14 @@ rt_texture_t vk_create_texture(rt_texture_info_t const& info)
     vkInfo.format = native.format;
     vkInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     vkInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    vkInfo.usage = rt_to_vk_image_usage(info.usages, info.format);
+    vkInfo.usage = rt_to_vk_image_usage(info.usages, info.format) |
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (info.data && samples == RT_TEXTURE_SAMPLE_1X)
         vkInfo.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     vkInfo.samples = rt_to_vk_sample_count(samples);
     vkInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (!rt_texture_has_depth(info.format) && !rt_texture_has_stencil(info.format))
+        vkInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     if (vkCreateImage(vulkan.device, &vkInfo, vulkan.allocator, &native.handle) != VK_SUCCESS)
     {
         vulkan.textures.erase(handle);
@@ -2332,16 +2318,10 @@ rt_texture_t vk_create_texture(rt_texture_info_t const& info)
         vk_staging_t staging = {};
         void* ptr = nullptr;
         bool immediate = vulkan.currentPassType == RT_MODULE_NONE;
-        if (immediate)
+        if (immediate && !vk_ensure_recording())
         {
-            VkCommandBufferBeginInfo beginInfo = {};
-            beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-            beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            if (vkBeginCommandBuffer(vulkan.cmdBuffer, &beginInfo) != VK_SUCCESS)
-            {
-                fprintf(stderr, "Vulkan: failed to begin command buffer");
-                abort();
-            }
+            fprintf(stderr, "Vulkan: failed to begin command buffer");
+            abort();
         }
         if (vk_create_staging(bytes, staging, &ptr))
         {
@@ -2356,22 +2336,6 @@ rt_texture_t vk_create_texture(rt_texture_info_t const& info)
             vulkan.pendingStaging.push_back(staging);
         }
         vk_transition_image(native, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        if (immediate)
-        {
-            if (vkEndCommandBuffer(vulkan.cmdBuffer) != VK_SUCCESS)
-            {
-                fprintf(stderr, "Vulkan: failed to end command buffer");
-                abort();
-            }
-            VkSubmitInfo submitInfo = {};
-            submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            submitInfo.commandBufferCount = 1;
-            submitInfo.pCommandBuffers = &vulkan.cmdBuffer;
-            vkQueueSubmit(vulkan.queue, 1, &submitInfo, VK_NULL_HANDLE);
-            vkQueueWaitIdle(vulkan.queue);
-            vk_flush_staging();
-            vkResetCommandBuffer(vulkan.cmdBuffer, 0);
-        }
     }
 
     if (native.samples == RT_TEXTURE_SAMPLE_4X && (native.target == RT_TEXTURE_2D || native.target == RT_TEXTURE_2D_MULTISAMPLE))
@@ -2470,12 +2434,14 @@ rt_texture_view_t vk_create_texture_view(rt_texture_t& texture, rt_texture_view_
     VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_2D;
     if (info.target == RT_TEXTURE_3D) viewType = VK_IMAGE_VIEW_TYPE_3D;
     else if (info.target == RT_TEXTURE_1D) viewType = VK_IMAGE_VIEW_TYPE_1D;
-    else if (info.target == RT_TEXTURE_2D_ARRAY || layerCount > 1) viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    else if (info.target == RT_TEXTURE_2D_ARRAY || tex->target == RT_TEXTURE_2D_ARRAY || layerCount > 1) viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 
     VkFormat imageFormat = result.format != RT_TEXTURE_NONE ? rt_to_vk_texture_format(result.format) : tex->format;
     VkImageViewUsageCreateInfo usageInfo = {};
     usageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
-    usageInfo.usage = rt_to_vk_image_usage(result.usages, result.format);
+    usageInfo.usage = rt_to_vk_image_usage(result.usages, result.format) | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (result.format == RT_TEXTURE_RGBA8UNORM_SRGB || result.format == RT_TEXTURE_BGRA8UNORM_SRGB)
+        usageInfo.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
     VkImageViewCreateInfo viewInfo = {};
     viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     viewInfo.pNext = info.usages ? &usageInfo : nullptr;
@@ -2611,6 +2577,15 @@ static void vk_write_binding_set(vk_binding_native_t& native, rt_binding_t const
             imageInfos[writeCount] = {samp->handle, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
             writes[writeCount].pImageInfo = &imageInfos[writeCount];
         }
+        else if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+        {
+            auto* view = vk_texture_view_native(item.texture);
+            auto const& samplerItem = binding.entry[layout->samplerEntryIndex[i]];
+            auto* samp = vk_sampler_native(samplerItem.sampler);
+            if (!view || !view->handle || !samp) continue;
+            imageInfos[writeCount] = {samp->handle, view->handle, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            writes[writeCount].pImageInfo = &imageInfos[writeCount];
+        }
         else if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
         {
             auto* view = vk_texture_view_native(item.texture);
@@ -2669,16 +2644,49 @@ rt_layout_t vk_create_layout(rt_layout_info_t const& info)
     {
         result.entry[i] = info.entry[i];
         native.entry[i] = info.entry[i];
-        if (info.entry[i].type == RT_BINDING_NONE)
+    }
+    for (uint32_t i = 0; i < RT_MAX_BINDING_HANDLE_NUM; ++i)
+    {
+        auto type = info.entry[i].type;
+        if (type == RT_BINDING_NONE)
             continue;
+        uint32_t samplerPartner = UINT32_MAX;
+        if (type == RT_BINDING_SAMPLER)
+        {
+            bool paired = false;
+            for (uint32_t j = 0; j < RT_MAX_BINDING_HANDLE_NUM; ++j)
+            {
+                if (j != i && info.entry[j].type == RT_BINDING_TEXTURE && info.entry[j].binding == info.entry[i].binding)
+                {
+                    paired = true;
+                    break;
+                }
+            }
+            if (paired)
+                continue;
+        }
+        else if (type == RT_BINDING_TEXTURE)
+        {
+            for (uint32_t j = 0; j < RT_MAX_BINDING_HANDLE_NUM; ++j)
+            {
+                if (j != i && info.entry[j].type == RT_BINDING_SAMPLER && info.entry[j].binding == info.entry[i].binding)
+                {
+                    samplerPartner = j;
+                    break;
+                }
+            }
+        }
         auto& item = layoutBindings[native.count];
         item.binding = info.entry[i].binding;
-        item.descriptorType = rt_to_vk_descriptor(info.entry[i].type);
+        item.descriptorType = samplerPartner != UINT32_MAX ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : rt_to_vk_descriptor(type);
         item.descriptorCount = 1;
         item.stageFlags = vk_shader_stages(info.entry[i].stages);
+        if (samplerPartner != UINT32_MAX)
+            item.stageFlags |= vk_shader_stages(info.entry[samplerPartner].stages);
         native.types[native.count] = item.descriptorType;
         native.bindings[native.count] = item.binding;
         native.entryIndex[native.count] = i;
+        native.samplerEntryIndex[native.count] = samplerPartner;
         native.count++;
     }
 
@@ -2779,7 +2787,7 @@ void vk_destroy_binding(rt_binding_t& binding)
             if (vulkan.currentBindingGroup == native)
                 vulkan.currentBindingGroup = nullptr;
             if (native->set && vulkan.descriptorPool)
-                vkFreeDescriptorSets(vulkan.device, vulkan.descriptorPool, 1, &native->set);
+                vulkan.pendingDescriptorSets.push_back(native->set);
             vulkan.bindings.erase(binding.handle);
         }
     }
@@ -2815,6 +2823,12 @@ void vk_bind_binding(rt_binding_t& binding)
             }
         }
         else if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+        {
+            if (auto* view = vk_texture_view_native(item.texture))
+                if (view->texture)
+                    vk_transition_image(*view->texture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        else if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
         {
             if (auto* view = vk_texture_view_native(item.texture))
                 if (view->texture)
@@ -2857,7 +2871,8 @@ rt_module_compute_t vk_create_module_compute(rt_module_compute_info_t const& inf
     pipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     pipelineInfo.stage.module = native.cshader;
     pipelineInfo.stage.pName = (info.cshader.entry && info.cshader.entry[0]) ? info.cshader.entry : "main";
-    if (vkCreateComputePipelines(vulkan.device, vulkan.pipelineCache, 1, &pipelineInfo, vulkan.allocator, &native.pipeline) != VK_SUCCESS)
+    VkResult computeResult = vkCreateComputePipelines(vulkan.device, vulkan.pipelineCache, 1, &pipelineInfo, vulkan.allocator, &native.pipeline);
+    if (computeResult != VK_SUCCESS)
     {
         result.native = &native;
         vk_destroy_module_native(handle, result.native);
@@ -3007,12 +3022,13 @@ rt_module_render_t vk_create_module_render(rt_module_render_info_t const& info)
     multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
-    const bool depthEnabled = (info.depth.func != RT_ALWAYS || info.depth.write);
-    const bool stencilEnabled =
-        (info.stencil.back.func != RT_ALWAYS || info.stencil.back.sfail != RT_STENCIL_KEEP ||
-         info.stencil.back.zfail != RT_STENCIL_KEEP || info.stencil.back.zpass != RT_STENCIL_KEEP ||
-         info.stencil.front.func != RT_ALWAYS || info.stencil.front.sfail != RT_STENCIL_KEEP ||
-         info.stencil.front.zfail != RT_STENCIL_KEEP || info.stencil.front.zpass != RT_STENCIL_KEEP);
+    const bool hasDepthFormat = (info.depth.format != RT_TEXTURE_NONE);
+    const bool depthEnabled = hasDepthFormat && (info.depth.func != RT_ALWAYS || info.depth.write);
+    const bool stencilEnabled = hasDepthFormat && (
+        info.stencil.back.func != RT_ALWAYS || info.stencil.back.sfail != RT_STENCIL_KEEP ||
+        info.stencil.back.zfail != RT_STENCIL_KEEP || info.stencil.back.zpass != RT_STENCIL_KEEP ||
+        info.stencil.front.func != RT_ALWAYS || info.stencil.front.sfail != RT_STENCIL_KEEP ||
+        info.stencil.front.zfail != RT_STENCIL_KEEP || info.stencil.front.zpass != RT_STENCIL_KEEP);
 
     VkPipelineDepthStencilStateCreateInfo depthStencil = {};
     depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -3070,15 +3086,19 @@ rt_module_render_t vk_create_module_render(rt_module_render_info_t const& info)
     dynamicState.pDynamicStates = dynamicStates;
 
     VkFormat depthStencilFormat = VK_FORMAT_UNDEFINED;
-    if (stencilEnabled) depthStencilFormat = VK_FORMAT_D24_UNORM_S8_UINT;
-    else if (depthEnabled) depthStencilFormat = VK_FORMAT_D32_SFLOAT;
+    bool stencilFormatEnabled = false;
+    if (hasDepthFormat)
+    {
+        depthStencilFormat = rt_to_vk_texture_format(info.depth.format);
+        stencilFormatEnabled = rt_texture_has_stencil(info.depth.format);
+    }
 
     VkPipelineRenderingCreateInfo renderingInfo = {};
     renderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     renderingInfo.colorAttachmentCount = colorCount;
     renderingInfo.pColorAttachmentFormats = colorCount ? colorFormats : nullptr;
     renderingInfo.depthAttachmentFormat = depthStencilFormat;
-    renderingInfo.stencilAttachmentFormat = stencilEnabled ? depthStencilFormat : VK_FORMAT_UNDEFINED;
+    renderingInfo.stencilAttachmentFormat = stencilFormatEnabled ? depthStencilFormat : VK_FORMAT_UNDEFINED;
 
     VkGraphicsPipelineCreateInfo pipelineInfo = {};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -3088,7 +3108,7 @@ rt_module_render_t vk_create_module_render(rt_module_render_info_t const& info)
     }
     else
     {
-        VkRenderPass legacyPass = vk_get_render_pass(colorCount, colorFormats, depthStencilFormat, stencilEnabled ? depthStencilFormat : VK_FORMAT_UNDEFINED);
+        VkRenderPass legacyPass = vk_get_render_pass(colorCount, colorFormats, depthStencilFormat, stencilFormatEnabled ? depthStencilFormat : VK_FORMAT_UNDEFINED);
         if (!legacyPass)
         {
             result.native = &native;
@@ -3108,7 +3128,8 @@ rt_module_render_t vk_create_module_render(rt_module_render_info_t const& info)
     pipelineInfo.pColorBlendState = &colorBlending;
     pipelineInfo.pDynamicState = &dynamicState;
     pipelineInfo.layout = native.pipelineLayout;
-    if (vkCreateGraphicsPipelines(vulkan.device, vulkan.pipelineCache, 1, &pipelineInfo, vulkan.allocator, &native.pipeline) != VK_SUCCESS)
+    VkResult renderResult = vkCreateGraphicsPipelines(vulkan.device, vulkan.pipelineCache, 1, &pipelineInfo, vulkan.allocator, &native.pipeline);
+    if (renderResult != VK_SUCCESS)
     {
         result.native = &native;
         vk_destroy_module_native(handle, result.native);
@@ -3176,10 +3197,7 @@ void vk_begin_compute(rt_pass_compute_t& pass)
         fprintf(stderr, "Pipeline not end");
         abort();
     }
-    VkCommandBufferBeginInfo beginInfo = {};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(vulkan.cmdBuffer, &beginInfo) != VK_SUCCESS)
+    if (!vk_ensure_recording())
     {
         fprintf(stderr, "Vulkan: failed to begin command buffer");
         abort();
@@ -3214,11 +3232,6 @@ void vk_end_compute(rt_pass_compute_t& pass)
     vulkan.currentBindingGroup = nullptr;
     for (auto& binding : vulkan.currentBinding)
         binding = {};
-    if (vkEndCommandBuffer(vulkan.cmdBuffer) != VK_SUCCESS)
-    {
-        fprintf(stderr, "Vulkan: failed to end command buffer");
-        abort();
-    }
 }
 
 void vk_bind_module_compute(rt_module_compute_t& module)
@@ -3347,10 +3360,7 @@ void vk_begin_render(rt_pass_render_t& pass)
         fprintf(stderr, "Pipeline not end");
         abort();
     }
-    VkCommandBufferBeginInfo beginInfo = {};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(vulkan.cmdBuffer, &beginInfo) != VK_SUCCESS)
+    if (!vk_ensure_recording())
     {
         fprintf(stderr, "Vulkan: failed to begin command buffer");
         abort();
@@ -3435,6 +3445,11 @@ void vk_end_render(rt_pass_render_t& pass)
         abort();
     }
     vk_suspend_rendering();
+    if (!((vk_pass_render_native_t*)vulkan.currentRenderPass->native)->rendering)
+    {
+        vk_begin_rendering();
+        vk_suspend_rendering();
+    }
 
     for (auto& color : pass.colors)
         if (auto* view = vk_texture_view_native(color.texture))
@@ -3452,11 +3467,6 @@ void vk_end_render(rt_pass_render_t& pass)
     vulkan.currentBindingGroup = nullptr;
     for (auto& binding : vulkan.currentBinding)
         binding = {};
-    if (vkEndCommandBuffer(vulkan.cmdBuffer) != VK_SUCCESS)
-    {
-        fprintf(stderr, "Vulkan: failed to end command buffer");
-        abort();
-    }
 }
 
 void vk_bind_module_render(rt_module_render_t& module)
@@ -3732,10 +3742,7 @@ void vk_begin_transfer(rt_pass_transfer_t& pass)
         fprintf(stderr, "Pipeline not end");
         abort();
     }
-    VkCommandBufferBeginInfo beginInfo = {};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(vulkan.cmdBuffer, &beginInfo) != VK_SUCCESS)
+    if (!vk_ensure_recording())
     {
         fprintf(stderr, "Vulkan: failed to begin command buffer");
         abort();
@@ -3761,11 +3768,6 @@ void vk_end_transfer(rt_pass_transfer_t& pass)
     pass.native = nullptr;
     vulkan.currentPassType = RT_MODULE_NONE;
     vulkan.currentPipeline = nullptr;
-    if (vkEndCommandBuffer(vulkan.cmdBuffer) != VK_SUCCESS)
-    {
-        fprintf(stderr, "Vulkan: failed to end command buffer");
-        abort();
-    }
 }
 
 void vk_copy_buffer(rt_buffer_copy_t source, rt_buffer_copy_t destination, size_t copySize)
@@ -4065,12 +4067,27 @@ void vk_draw_meshlet(rt_mesh_t& mesh)
 
 void vk_submit()
 {
+    if (vulkan.currentPassType != RT_MODULE_NONE)
+        return;
+    if (!vulkan.cmdRecording)
+        return;
+    if (vkEndCommandBuffer(vulkan.cmdBuffer) != VK_SUCCESS)
+    {
+        fprintf(stderr, "Vulkan: failed to end command buffer");
+        abort();
+    }
+    vulkan.cmdRecording = false;
     VkSubmitInfo submitInfo = {};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &vulkan.cmdBuffer;
     vkQueueSubmit(vulkan.queue, 1, &submitInfo, VK_NULL_HANDLE);
     vkQueueWaitIdle(vulkan.queue);
+    if (!vulkan.pendingDescriptorSets.empty())
+    {
+        vkFreeDescriptorSets(vulkan.device, vulkan.descriptorPool, (uint32_t)vulkan.pendingDescriptorSets.size(), vulkan.pendingDescriptorSets.data());
+        vulkan.pendingDescriptorSets.clear();
+    }
     vk_flush_staging();
     for (auto framebuffer : vulkan.pendingFramebuffers)
     {

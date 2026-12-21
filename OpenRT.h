@@ -675,6 +675,7 @@ struct rt_module_render_info_t
     } colors[RT_MAX_COLOR_TEXTURE_NUM];
     struct
     {
+        rt_texture_format_t format = RT_TEXTURE_NONE;
         bool write = false;
         float bias = 0.0f;
         float biasSlope = 0.0f;

@@ -517,6 +517,8 @@ struct dx_buffer_native_t
     void* mapped = nullptr;
     size_t mappedOffset = 0;
     size_t mappedSize = 0;
+    ComPtr<ID3D12Resource> mappedStaging;
+    bool mappedReadback = false;
     uint32_t bindlessBuffer = 0;
 };
 
@@ -567,6 +569,11 @@ struct dx_module_native_t
 {
     ComPtr<ID3D12RootSignature> rootSignature;
     ComPtr<ID3D12PipelineState> pipeline;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
+    bool hasPsoDesc = false;
+    DXGI_FORMAT psoDepthFormat = DXGI_FORMAT_UNKNOWN;
+    std::map<uint32_t, ComPtr<ID3D12PipelineState>> depthPipelines;
+    std::vector<D3D12_INPUT_ELEMENT_DESC> inputElements;
     D3D12_SHADER_BYTECODE vshader = {}, tshader = {}, mshader = {}, fshader = {}, cshader = {};
     std::vector<uint8_t> vcode, tcode, mcode, fcode, ccode;
     D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -636,6 +643,13 @@ struct dx_native_t
     std::vector<dx_staging_t> pendingStaging;
     uint8_t pushData[128] = {};
     uint32_t pushCount = 0;
+    D3D12_VIEWPORT lastViewport = {};
+    D3D12_RECT lastScissor = {};
+    bool hasViewport = false;
+    bool hasScissor = false;
+    DXGI_FORMAT currentDepthFormat = DXGI_FORMAT_UNKNOWN;
+    float lastBlendConstant[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int32_t lastStencilReference = 0;
 
     struct
     {
@@ -662,6 +676,24 @@ struct dx_native_t
     rt_module_compute_t* currentComputeModule = nullptr;
     dx_binding_native_t* currentBindingGroup = nullptr;
 } static direct;
+
+static void dx_dump_debug_messages()
+{
+    ComPtr<ID3D12InfoQueue> infoQueue;
+    if (FAILED(direct.device.As(&infoQueue))) return;
+    UINT64 count = infoQueue->GetNumStoredMessages();
+    for (UINT64 i = 0; i < count; ++i)
+    {
+        SIZE_T size = 0;
+        infoQueue->GetMessage(i, nullptr, &size);
+        if (!size) continue;
+        std::vector<uint8_t> buffer(size);
+        auto* message = (D3D12_MESSAGE*)buffer.data();
+        if (SUCCEEDED(infoQueue->GetMessage(i, message, &size)))
+            fprintf(stderr, "D3D12: %s\n", message->pDescription);
+    }
+    infoQueue->ClearStoredMessages();
+}
 
 static void dx_wait_gpu()
 {
@@ -707,6 +739,13 @@ static bool dx_create_staging(size_t size, dx_staging_t& staging, void** mapped)
 static void dx_transition_buffer(dx_buffer_native_t& buffer, D3D12_RESOURCE_STATES dst)
 {
     if (!buffer.handle || buffer.state == dst) return;
+    // Upload/readback heap resources are implicitly in their fixed state and
+    // cannot be transitioned with a resource barrier.
+    if (buffer.heap != D3D12_HEAP_TYPE_DEFAULT)
+    {
+        buffer.state = dst;
+        return;
+    }
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition.pResource = buffer.handle.Get();
@@ -1318,7 +1357,8 @@ rt_buffer_t dx_create_buffer(rt_buffer_info_t const& info)
 
     uint32_t handle = direct.bufferID + 1;
     auto& native = direct.buffers[handle];
-    bool hostVisible = (info.usages & (RT_BUFFER_USAGE_MAP_READ | RT_BUFFER_USAGE_MAP_WRITE)) || info.data;
+    bool storage = (info.usages & RT_BUFFER_USAGE_STORAGE) != 0;
+    bool hostVisible = !storage && ((info.usages & (RT_BUFFER_USAGE_MAP_READ | RT_BUFFER_USAGE_MAP_WRITE)) || info.data);
     native.heap = hostVisible ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT;
 
     D3D12_HEAP_PROPERTIES heap = {};
@@ -1331,12 +1371,15 @@ rt_buffer_t dx_create_buffer(rt_buffer_info_t const& info)
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    if ((info.usages & RT_BUFFER_USAGE_STORAGE) && native.heap != D3D12_HEAP_TYPE_UPLOAD)
+    if (info.usages & RT_BUFFER_USAGE_STORAGE)
         desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     D3D12_RESOURCE_STATES init = (native.heap == D3D12_HEAP_TYPE_UPLOAD) ?
         D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON;
-    if (FAILED(direct.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, init, nullptr, IID_PPV_ARGS(&native.handle))))
+    HRESULT createResult = direct.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, init, nullptr, IID_PPV_ARGS(&native.handle));
+    if (FAILED(createResult))
     {
+        fprintf(stderr, "DirectX: create buffer failed hr=0x%08X size=%zu usages=%u flags=%u\n", (unsigned)createResult, info.size, info.usages, (unsigned)desc.Flags);
+        dx_dump_debug_messages();
         direct.buffers.erase(handle);
         return {};
     }
@@ -1411,16 +1454,72 @@ void dx_destroy_buffer(rt_buffer_t& buffer)
 
 void* dx_map_buffer(rt_buffer_t& buffer, rt_access_t mode, size_t offset, size_t size)
 {
-    (void)mode;
     auto* native = dx_buffer_native(buffer);
     if (!native || !native->handle) return nullptr;
     if (offset > buffer.size) return nullptr;
     if (size == 0) size = buffer.size - offset;
     if (size == 0 || offset + size > buffer.size) return nullptr;
-    if (native->heap != D3D12_HEAP_TYPE_UPLOAD && native->heap != D3D12_HEAP_TYPE_READBACK)
-        return nullptr;
     if (native->mapped)
-        native->handle->Unmap(0, nullptr);
+        dx_unmap_buffer(buffer);
+    if (native->heap != D3D12_HEAP_TYPE_UPLOAD && native->heap != D3D12_HEAP_TYPE_READBACK)
+    {
+        if (mode == RT_READ_ONLY)
+        {
+            D3D12_HEAP_PROPERTIES heap = {};
+            heap.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC desc = {};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = size;
+            desc.Height = 1;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            ComPtr<ID3D12Resource> staging;
+            if (FAILED(direct.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&staging))))
+                return nullptr;
+            dx_transition_buffer(*native, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            direct.cmd->CopyBufferRegion(staging.Get(), 0, native->handle.Get(), (UINT64)offset, size);
+            dx_submit();
+            void* ptr = nullptr;
+            D3D12_RANGE range = {0, size};
+            if (FAILED(staging->Map(0, &range, &ptr)))
+                return nullptr;
+            native->mappedStaging = staging;
+            native->mappedReadback = true;
+            native->mapped = ptr;
+            native->mappedOffset = offset;
+            native->mappedSize = size;
+            return ptr;
+        }
+        if (mode == RT_WRITE_ONLY || mode == RT_READ_WRITE)
+        {
+            D3D12_HEAP_PROPERTIES heap = {};
+            heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_RESOURCE_DESC desc = {};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = size;
+            desc.Height = 1;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            ComPtr<ID3D12Resource> staging;
+            if (FAILED(direct.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging))))
+                return nullptr;
+            void* ptr = nullptr;
+            D3D12_RANGE range = {0, 0};
+            if (FAILED(staging->Map(0, &range, &ptr)))
+                return nullptr;
+            native->mappedStaging = staging;
+            native->mappedReadback = false;
+            native->mapped = ptr;
+            native->mappedOffset = offset;
+            native->mappedSize = size;
+            return ptr;
+        }
+        return nullptr;
+    }
     D3D12_RANGE range = {offset, offset + size};
     void* ptr = nullptr;
     if (FAILED(native->handle->Map(0, &range, &ptr)))
@@ -1434,11 +1533,28 @@ void* dx_map_buffer(rt_buffer_t& buffer, rt_access_t mode, size_t offset, size_t
 void dx_unmap_buffer(rt_buffer_t& buffer)
 {
     auto* native = dx_buffer_native(buffer);
-    if (!native || !native->mapped || !native->handle) return;
-    native->handle->Unmap(0, nullptr);
+    if (!native || !native->mapped) return;
+    if (native->mappedStaging)
+    {
+        native->mappedStaging->Unmap(0, nullptr);
+        if (!native->mappedReadback)
+        {
+            dx_transition_buffer(*native, D3D12_RESOURCE_STATE_COPY_DEST);
+            direct.cmd->CopyBufferRegion(native->handle.Get(), (UINT64)native->mappedOffset, native->mappedStaging.Get(), 0, native->mappedSize);
+            dx_staging_t staging = {};
+            staging.buffer = native->mappedStaging;
+            direct.pendingStaging.push_back(std::move(staging));
+        }
+        native->mappedStaging.Reset();
+    }
+    else if (native->handle)
+    {
+        native->handle->Unmap(0, nullptr);
+    }
     native->mapped = nullptr;
     native->mappedOffset = 0;
     native->mappedSize = 0;
+    native->mappedReadback = false;
 }
 
 rt_texture_t dx_create_texture(rt_texture_info_t const& info)
@@ -1499,17 +1615,17 @@ rt_texture_t dx_create_texture(rt_texture_info_t const& info)
         if (info.usages & RT_TEXTURE_USAGE_RENDER_ATTACHMENT)
             desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     }
-    if ((info.usages & (RT_TEXTURE_USAGE_TEXTURE_BINDING | RT_TEXTURE_USAGE_STORAGE_BINDING)) == 0)
-        desc.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
-
     D3D12_CLEAR_VALUE clear = {};
     clear.Format = native.format;
     if (dx_is_depth(native.format))
         clear.DepthStencil.Depth = 1.0f;
     D3D12_CLEAR_VALUE* pClear = (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) ? &clear : nullptr;
     D3D12_RESOURCE_STATES init = D3D12_RESOURCE_STATE_COMMON;
-    if (FAILED(direct.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, init, pClear, IID_PPV_ARGS(&native.handle))))
+    HRESULT texResult = direct.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, init, pClear, IID_PPV_ARGS(&native.handle));
+    if (FAILED(texResult))
     {
+        fprintf(stderr, "DirectX: create texture failed hr=0x%08X %ux%u format=%d usages=%u flags=%u\n", (unsigned)texResult, native.width, native.height, (int)native.format, info.usages, (unsigned)desc.Flags);
+        dx_dump_debug_messages();
         direct.textures.erase(handle);
         return {};
     }
@@ -1539,11 +1655,23 @@ rt_texture_t dx_create_texture(rt_texture_info_t const& info)
             direct.cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
             direct.pendingStaging.push_back(std::move(staging));
         }
-        dx_transition_image(native, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        D3D12_RESOURCE_STATES shaderState = (info.usages & RT_TEXTURE_USAGE_STORAGE_BINDING)
+            ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+            : (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (info.usages & RT_TEXTURE_USAGE_RENDER_ATTACHMENT)
+            shaderState = dx_is_depth(native.format) ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+        dx_transition_image(native, shaderState);
     }
     else
     {
-        dx_transition_image(native, dx_is_depth(native.format) ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET);
+        D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON;
+        if (info.usages & RT_TEXTURE_USAGE_RENDER_ATTACHMENT)
+            initialState = dx_is_depth(native.format) ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+        else if (info.usages & RT_TEXTURE_USAGE_STORAGE_BINDING)
+            initialState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        else if (info.usages & RT_TEXTURE_USAGE_TEXTURE_BINDING)
+            initialState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        dx_transition_image(native, initialState);
     }
 
     if (native.samples == 4 && (native.target == RT_TEXTURE_2D || native.target == RT_TEXTURE_2D_MULTISAMPLE))
@@ -1754,7 +1882,8 @@ static void dx_use_layout(dx_module_native_t& native, rt_layout_t const& layout,
     auto* src = dx_layout_native(layout);
     if (!src || !src->rootSignature)
     {
-        fprintf(stderr, "Module requires a layout");
+        fprintf(stderr, "DirectX: module requires a layout (layout=%p native=%p)\n", (void*)&layout, layout.native);
+        dx_dump_debug_messages();
         abort();
     }
     native.rootSignature = src->rootSignature;
@@ -1788,6 +1917,7 @@ rt_layout_t dx_create_layout(rt_layout_info_t const& info)
     params[0].Constants.Num32BitValues = 32;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     uint32_t paramCount = 1;
+    bool hasSamplerRegister0 = false;
     for (uint32_t i = 0; i < RT_MAX_BINDING_HANDLE_NUM; ++i)
     {
         result.entry[i] = info.entry[i];
@@ -1817,6 +1947,7 @@ rt_layout_t dx_create_layout(rt_layout_info_t const& info)
         {
             kind = DX_KIND_SAMPLER;
             rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+            if (info.entry[i].binding == 0) hasSamplerRegister0 = true;
         }
         else continue;
         native.kinds[native.count] = kind;
@@ -1857,15 +1988,43 @@ rt_layout_t dx_create_layout(rt_layout_info_t const& info)
     params[paramCount].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     native.bindlessBufferRoot = paramCount;
     paramCount++;
+    D3D12_STATIC_SAMPLER_DESC bindlessSampler = {};
+    bindlessSampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    bindlessSampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    bindlessSampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    bindlessSampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    bindlessSampler.MipLODBias = 0;
+    bindlessSampler.MaxAnisotropy = 1;
+    bindlessSampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    bindlessSampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+    bindlessSampler.MinLOD = 0.0f;
+    bindlessSampler.MaxLOD = D3D12_FLOAT32_MAX;
+    bindlessSampler.ShaderRegister = 0;
+    bindlessSampler.RegisterSpace = 0;
+    bindlessSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_ROOT_SIGNATURE_DESC desc = {};
     desc.NumParameters = paramCount;
     desc.pParameters = params;
     desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-    ComPtr<ID3DBlob> blob, error;
-    if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
-        FAILED(direct.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
-            IID_PPV_ARGS(&native.rootSignature))))
+    if (!hasSamplerRegister0)
     {
+        desc.NumStaticSamplers = 1;
+        desc.pStaticSamplers = &bindlessSampler;
+    }
+    ComPtr<ID3DBlob> blob, error;
+    HRESULT sigResult = 0;
+    if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) || blob == nullptr)
+    {
+        fprintf(stderr, "DirectX: failed to serialize root signature\n");
+        if (error) fprintf(stderr, "%.*s\n", (int)error->GetBufferSize(), (const char*)error->GetBufferPointer());
+        direct.layouts.erase(handle);
+        return {};
+    }
+    sigResult = direct.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&native.rootSignature));
+    if (FAILED(sigResult))
+    {
+        fprintf(stderr, "DirectX: failed to create root signature hr=0x%08X\n", (unsigned)sigResult);
+        dx_dump_debug_messages();
         direct.layouts.erase(handle);
         return {};
     }
@@ -1947,8 +2106,12 @@ rt_module_compute_t dx_create_module_compute(rt_module_compute_info_t const& inf
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {};
     pso.pRootSignature = native.rootSignature.Get();
     pso.CS = native.cshader;
-    if (FAILED(direct.device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&native.pipeline))))
+    HRESULT createResult = direct.device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&native.pipeline));
+    if (FAILED(createResult))
     {
+        fprintf(stderr, "DirectX: compute pipeline creation failed hr=0x%08X (cs=%p/%u)\n",
+            (unsigned)createResult, info.cshader.code, info.cshader.size);
+        dx_dump_debug_messages();
         result.native = &native;
         dx_destroy_module_native(handle, result.native);
         return {};
@@ -1957,6 +2120,96 @@ rt_module_compute_t dx_create_module_compute(rt_module_compute_info_t const& inf
     result.handle = handle;
     result.native = &native;
     return result;
+}
+
+struct dx_mesh_pso_stream_t
+{
+    alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE rootType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
+    ID3D12RootSignature* root = nullptr;
+    alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE asType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS;
+    D3D12_SHADER_BYTECODE as = {};
+    alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE msType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+    D3D12_SHADER_BYTECODE ms = {};
+    alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE psType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
+    D3D12_SHADER_BYTECODE ps = {};
+    alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE blendType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND;
+    D3D12_BLEND_DESC blend = {};
+    alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE sampleMaskType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK;
+    UINT sampleMask = UINT_MAX;
+    alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE rasterizerType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER;
+    D3D12_RASTERIZER_DESC rasterizer = {};
+    alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE depthStencilType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL;
+    D3D12_DEPTH_STENCIL_DESC depthStencil = {};
+    alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE topologyType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY;
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE rtvType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
+    D3D12_RT_FORMAT_ARRAY rtv = {};
+    alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE dsvType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;
+    DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN;
+    alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE sampleDescType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
+    DXGI_SAMPLE_DESC sampleDesc = {1, 0};
+};
+
+static HRESULT dx_create_graphics_pipeline(dx_module_native_t& native, D3D12_GRAPHICS_PIPELINE_STATE_DESC const& pso, ComPtr<ID3D12PipelineState>& pipeline)
+{
+    if (pso.VS.pShaderBytecode)
+        return direct.device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipeline));
+    // 网格着色器管线需要通过 pipeline state stream 创建
+    dx_mesh_pso_stream_t stream;
+    stream.root = pso.pRootSignature;
+    stream.as = native.tshader;
+    stream.ms = native.mshader;
+    stream.ps = native.fshader;
+    stream.blend = pso.BlendState;
+    stream.sampleMask = pso.SampleMask;
+    stream.rasterizer = pso.RasterizerState;
+    stream.depthStencil = pso.DepthStencilState;
+    stream.topology = pso.PrimitiveTopologyType;
+    stream.rtv.NumRenderTargets = pso.NumRenderTargets;
+    for (uint32_t i = 0; i < RT_MAX_COLOR_TEXTURE_NUM; ++i)
+        stream.rtv.RTFormats[i] = pso.RTVFormats[i];
+    stream.dsv = pso.DSVFormat;
+    stream.sampleDesc = pso.SampleDesc;
+    D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = {};
+    streamDesc.SizeInBytes = sizeof(stream);
+    streamDesc.pPipelineStateSubobjectStream = &stream;
+    ComPtr<ID3D12Device2> device2;
+    if (SUCCEEDED(direct.device.As(&device2)))
+        return device2->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&pipeline));
+    fprintf(stderr, "Mesh shader pipeline requires ID3D12Device2");
+    return E_FAIL;
+}
+
+static ID3D12PipelineState* dx_module_pipeline_for_depth(dx_module_native_t& native, DXGI_FORMAT depthFormat)
+{
+    if (!native.hasPsoDesc || depthFormat == native.psoDepthFormat)
+        return native.pipeline.Get();
+    uint32_t key = (uint32_t)depthFormat;
+    auto it = native.depthPipelines.find(key);
+    if (it != native.depthPipelines.end())
+        return it->second.Get();
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso = native.psoDesc;
+    pso.DSVFormat = depthFormat;
+    if (depthFormat == DXGI_FORMAT_UNKNOWN)
+    {
+        pso.DepthStencilState.DepthEnable = FALSE;
+        pso.DepthStencilState.StencilEnable = FALSE;
+    }
+    else if (depthFormat == DXGI_FORMAT_D32_FLOAT || depthFormat == DXGI_FORMAT_D16_UNORM)
+    {
+        pso.DepthStencilState.StencilEnable = FALSE;
+    }
+    ComPtr<ID3D12PipelineState> variant;
+    HRESULT hr = dx_create_graphics_pipeline(native, pso, variant);
+    if (FAILED(hr))
+    {
+        fprintf(stderr, "DirectX: graphics pipeline depth variant failed hr=0x%08X dsv=%d\n", (unsigned)hr, (int)depthFormat);
+        dx_dump_debug_messages();
+        return nullptr;
+    }
+    auto& stored = native.depthPipelines[key];
+    stored = variant;
+    return stored.Get();
 }
 
 rt_module_render_t dx_create_module_render(rt_module_render_info_t const& info)
@@ -1986,7 +2239,13 @@ rt_module_render_t dx_create_module_render(rt_module_render_info_t const& info)
     else
     {
         direct.modules.erase(handle);
-        fprintf(stderr, "Render module requires a vertex shader or a mesh shader");
+        fprintf(stderr, "Render module requires a vertex shader or a mesh shader (vs=%p/%u ms=%p/%u ts=%p/%u fs=%p/%u)\n",
+            info.vshader.code, info.vshader.size, info.mshader.code, info.mshader.size,
+            info.tshader.code, info.tshader.size, info.fshader.code, info.fshader.size);
+        if (info.vshader.code && info.vshader.size >= 4)
+            fprintf(stderr, "  vs bytes: %02X %02X %02X %02X\n", (unsigned char)info.vshader.code[0], (unsigned char)info.vshader.code[1], (unsigned char)info.vshader.code[2], (unsigned char)info.vshader.code[3]);
+        if (info.fshader.code && info.fshader.size >= 4)
+            fprintf(stderr, "  fs bytes: %02X %02X %02X %02X\n", (unsigned char)info.fshader.code[0], (unsigned char)info.fshader.code[1], (unsigned char)info.fshader.code[2], (unsigned char)info.fshader.code[3]);
         abort();
     }
     if (info.fshader.code && info.fshader.size)
@@ -1996,22 +2255,22 @@ rt_module_render_t dx_create_module_render(rt_module_render_info_t const& info)
         native.fshader.BytecodeLength = native.fcode.size();
     }
     dx_use_layout(native, info.layout, result.layout);
-    D3D12_INPUT_ELEMENT_DESC elements[RT_MAX_VERTEX_BUFFER_NUM * RT_MAX_VERTEX_ATTRIB_NUM] = {};
-    uint32_t attrCount = 0;
+    native.inputElements.clear();
     for (uint32_t i = 0; i < RT_MAX_VERTEX_BUFFER_NUM; ++i)
     {
         for (auto& attrib : info.vertex[i].attrib)
         {
             if (attrib.format == RT_VERTEX_NONE) continue;
-            elements[attrCount].SemanticName = "TEXCOORD";
-            elements[attrCount].SemanticIndex = attrib.location;
-            elements[attrCount].Format = rt_to_dx_vertex_format(attrib.format);
-            elements[attrCount].InputSlot = i;
-            elements[attrCount].AlignedByteOffset = attrib.offset;
-            elements[attrCount].InputSlotClass = info.vertex[i].instance ?
+            D3D12_INPUT_ELEMENT_DESC element = {};
+            element.SemanticName = "TEXCOORD";
+            element.SemanticIndex = attrib.location;
+            element.Format = rt_to_dx_vertex_format(attrib.format);
+            element.InputSlot = i;
+            element.AlignedByteOffset = attrib.offset;
+            element.InputSlotClass = info.vertex[i].instance ?
                 D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA : D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
-            elements[attrCount].InstanceDataStepRate = info.vertex[i].instance ? 1 : 0;
-            attrCount++;
+            element.InstanceDataStepRate = info.vertex[i].instance ? 1 : 0;
+            native.inputElements.push_back(element);
         }
     }
     const bool depthEnabled = (info.depth.func != RT_ALWAYS || info.depth.write);
@@ -2024,7 +2283,7 @@ rt_module_render_t dx_create_module_render(rt_module_render_info_t const& info)
     pso.pRootSignature = native.rootSignature.Get();
     pso.VS = native.vshader;
     pso.PS = native.fshader;
-    pso.InputLayout = {elements, attrCount};
+    pso.InputLayout = {native.inputElements.empty() ? nullptr : native.inputElements.data(), (UINT)native.inputElements.size()};
     pso.PrimitiveTopologyType = rt_to_dx_topology_type(info.primitive);
     pso.RasterizerState.FillMode = rt_to_dx_fill(info.fill_mode);
     pso.RasterizerState.CullMode = rt_to_dx_cull(info.cull_mode);
@@ -2081,66 +2340,15 @@ rt_module_render_t dx_create_module_render(rt_module_render_info_t const& info)
     if (stencilEnabled) pso.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
     else if (depthEnabled) pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
     native.topology = rt_to_dx_topology(info.primitive);
-    HRESULT hr = E_FAIL;
-    if (native.vshader.pShaderBytecode)
-    {
-        hr = direct.device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&native.pipeline));
-    }
-    else
-    {
-        // 网格着色器管线需要通过 pipeline state stream 创建
-        struct alignas(void*) dx_mesh_stream_t
-        {
-            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE rootType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
-            ID3D12RootSignature* root = nullptr;
-            alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE asType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS;
-            D3D12_SHADER_BYTECODE as = {};
-            alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE msType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
-            D3D12_SHADER_BYTECODE ms = {};
-            alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE psType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
-            D3D12_SHADER_BYTECODE ps = {};
-            alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE blendType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND;
-            D3D12_BLEND_DESC blend = {};
-            alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE sampleMaskType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK;
-            UINT sampleMask = UINT_MAX;
-            alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE rasterizerType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER;
-            D3D12_RASTERIZER_DESC rasterizer = {};
-            alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE depthStencilType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL;
-            D3D12_DEPTH_STENCIL_DESC depthStencil = {};
-            alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE topologyType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY;
-            D3D12_PRIMITIVE_TOPOLOGY_TYPE topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE rtvType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
-            D3D12_RT_FORMAT_ARRAY rtv = {};
-            alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE dsvType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;
-            DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN;
-            alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE sampleDescType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
-            DXGI_SAMPLE_DESC sampleDesc = {1, 0};
-        } stream;
-        stream.root = pso.pRootSignature;
-        stream.as = native.tshader;
-        stream.ms = native.mshader;
-        stream.ps = native.fshader;
-        stream.blend = pso.BlendState;
-        stream.sampleMask = pso.SampleMask;
-        stream.rasterizer = pso.RasterizerState;
-        stream.depthStencil = pso.DepthStencilState;
-        stream.topology = pso.PrimitiveTopologyType;
-        stream.rtv.NumRenderTargets = pso.NumRenderTargets;
-        for (uint32_t i = 0; i < RT_MAX_COLOR_TEXTURE_NUM; ++i)
-            stream.rtv.RTFormats[i] = pso.RTVFormats[i];
-        stream.dsv = pso.DSVFormat;
-        stream.sampleDesc = pso.SampleDesc;
-        D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = {};
-        streamDesc.SizeInBytes = sizeof(stream);
-        streamDesc.pPipelineStateSubobjectStream = &stream;
-        ComPtr<ID3D12Device2> device2;
-        if (SUCCEEDED(direct.device.As(&device2)))
-            hr = device2->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&native.pipeline));
-        else
-            fprintf(stderr, "Mesh shader pipeline requires ID3D12Device2");
-    }
+    native.psoDesc = pso;
+    native.psoDepthFormat = pso.DSVFormat;
+    native.hasPsoDesc = true;
+    HRESULT hr = dx_create_graphics_pipeline(native, pso, native.pipeline);
     if (FAILED(hr))
     {
+        fprintf(stderr, "DirectX: graphics pipeline creation failed hr=0x%08X (vs=%p/%u fs=%p/%u)\n",
+            (unsigned)hr, info.vshader.code, info.vshader.size, info.fshader.code, info.fshader.size);
+        dx_dump_debug_messages();
         result.native = &native;
         dx_destroy_module_native(handle, result.native);
         return {};
@@ -2221,9 +2429,11 @@ static ID3D12CommandSignature* dx_indirect_signature(D3D12_INDIRECT_ARGUMENT_TYP
     desc.ByteStride = stride;
     desc.NumArgumentDescs = 1;
     desc.pArgumentDescs = &arg;
-    if (FAILED(direct.device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&(*slot)))))
+    HRESULT sigResult = direct.device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&(*slot)));
+    if (FAILED(sigResult))
     {
-        fprintf(stderr, "DirectX: failed to create command signature");
+        fprintf(stderr, "DirectX: failed to create command signature (type=%d, stride=%u, hr=0x%08X)\n", (int)type, stride, (unsigned)sigResult);
+        dx_dump_debug_messages();
         abort();
     }
     if (type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)
@@ -2403,6 +2613,94 @@ static void dx_bind_draw_vbos(rt_buffer_view_t vbo[], uint32_t vbo_num)
     }
 }
 
+static void dx_create_rtv_for_view(rt_texture_view_t const& textureView, dx_texture_view_native_t* view, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
+{
+    auto* tex = view->texture;
+    D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+    rtvDesc.Format = tex->format;
+    if (textureView.target == RT_TEXTURE_2D_ARRAY || textureView.layer_count > 1 || textureView.base_layer != 0 || tex->layers > 1)
+    {
+        rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+        rtvDesc.Texture2DArray.MipSlice = textureView.base_level;
+        rtvDesc.Texture2DArray.FirstArraySlice = textureView.base_layer;
+        rtvDesc.Texture2DArray.ArraySize = std::max(1u, textureView.layer_count);
+    }
+    else
+    {
+        rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        rtvDesc.Texture2D.MipSlice = textureView.base_level;
+    }
+    direct.device->CreateRenderTargetView(tex->handle.Get(), &rtvDesc, rtv);
+}
+
+static void dx_create_dsv_for_view(rt_texture_view_t const& textureView, dx_texture_view_native_t* view, D3D12_CPU_DESCRIPTOR_HANDLE dsv)
+{
+    auto* tex = view->texture;
+    D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
+    dsvDesc.Format = tex->format;
+    if (textureView.target == RT_TEXTURE_2D_ARRAY || textureView.layer_count > 1 || textureView.base_layer != 0 || tex->layers > 1)
+    {
+        dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+        dsvDesc.Texture2DArray.MipSlice = textureView.base_level;
+        dsvDesc.Texture2DArray.FirstArraySlice = textureView.base_layer;
+        dsvDesc.Texture2DArray.ArraySize = std::max(1u, textureView.layer_count);
+    }
+    else
+    {
+        dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        dsvDesc.Texture2D.MipSlice = textureView.base_level;
+    }
+    direct.device->CreateDepthStencilView(tex->handle.Get(), &dsvDesc, dsv);
+}
+
+static void dx_bind_pass_attachments(rt_pass_render_t& pass, bool clear)
+{
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[RT_MAX_COLOR_TEXTURE_NUM] = {};
+    uint32_t colorCount = 0;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvStart = direct.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    for (uint32_t i = 0; i < RT_MAX_COLOR_TEXTURE_NUM; ++i)
+    {
+        if (pass.colors[i].texture.format == RT_TEXTURE_NONE)
+            continue;
+        auto* view = dx_texture_view_native(pass.colors[i].texture);
+        if (!view || !view->texture || !view->texture->handle) continue;
+        auto* tex = view->texture;
+        dx_transition_image(*tex, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvStart;
+        rtv.ptr += (SIZE_T)i * direct.rtvSize;
+        dx_create_rtv_for_view(pass.colors[i].texture, view, rtv);
+        rtvs[i] = rtv;
+        if (clear && pass.colors[i].clear)
+        {
+            float clearValue[4] = {pass.colors[i].value.r, pass.colors[i].value.g, pass.colors[i].value.b, pass.colors[i].value.a};
+            direct.cmd->ClearRenderTargetView(rtv, clearValue, 0, nullptr);
+        }
+        colorCount = i + 1;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv = {};
+    bool hasDepth = false;
+    if (auto* view = dx_texture_view_native(pass.depth.texture))
+    {
+        if (view->texture && view->texture->handle)
+        {
+            auto* tex = view->texture;
+            dx_transition_image(*tex, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            dsv = direct.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+            dx_create_dsv_for_view(pass.depth.texture, view, dsv);
+            if (clear && (pass.depth.clear || pass.stencil.clear))
+            {
+                D3D12_CLEAR_FLAGS flags = {};
+                if (pass.depth.clear) flags |= D3D12_CLEAR_FLAG_DEPTH;
+                if (pass.stencil.clear) flags |= D3D12_CLEAR_FLAG_STENCIL;
+                direct.cmd->ClearDepthStencilView(dsv, flags, pass.depth.value, (UINT8)pass.stencil.value, 0, nullptr);
+            }
+            hasDepth = true;
+        }
+    }
+    direct.cmd->OMSetRenderTargets(colorCount, colorCount ? rtvs : nullptr, FALSE, hasDepth ? &dsv : nullptr);
+    direct.currentDepthFormat = hasDepth ? (dx_texture_view_native(pass.depth.texture)->texture->format) : DXGI_FORMAT_UNKNOWN;
+}
+
 void dx_begin_render(rt_pass_render_t& pass)
 {
     if (direct.currentPipeline)
@@ -2432,11 +2730,7 @@ void dx_begin_render(rt_pass_render_t& pass)
         dx_transition_image(*tex, D3D12_RESOURCE_STATE_RENDER_TARGET);
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvStart;
         rtv.ptr += (SIZE_T)i * direct.rtvSize;
-        D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
-        rtvDesc.Format = tex->format;
-        rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        rtvDesc.Texture2D.MipSlice = pass.colors[i].texture.base_level;
-        direct.device->CreateRenderTargetView(tex->handle.Get(), &rtvDesc, rtv);
+        dx_create_rtv_for_view(pass.colors[i].texture, view, rtv);
         rtvs[i] = rtv;
         if (pass.colors[i].clear)
         {
@@ -2458,11 +2752,7 @@ void dx_begin_render(rt_pass_render_t& pass)
             auto* tex = view->texture;
             dx_transition_image(*tex, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             dsv = direct.dsvHeap->GetCPUDescriptorHandleForHeapStart();
-            D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
-            dsvDesc.Format = tex->format;
-            dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-            dsvDesc.Texture2D.MipSlice = pass.depth.texture.base_level;
-            direct.device->CreateDepthStencilView(tex->handle.Get(), &dsvDesc, dsv);
+            dx_create_dsv_for_view(pass.depth.texture, view, dsv);
             if (pass.depth.clear || pass.stencil.clear)
             {
                 D3D12_CLEAR_FLAGS flags = {};
@@ -2478,6 +2768,7 @@ void dx_begin_render(rt_pass_render_t& pass)
     }
 
     direct.cmd->OMSetRenderTargets(colorCount, colorCount ? rtvs : nullptr, FALSE, hasDepth ? &dsv : nullptr);
+    direct.currentDepthFormat = hasDepth ? (dx_texture_view_native(pass.depth.texture)->texture->format) : DXGI_FORMAT_UNKNOWN;
     dx_set_viewport(0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f);
     dx_set_scissor(0, 0, (int32_t)width, (int32_t)height);
     dx_set_blend_constant(0.0f, 0.0f, 0.0f, 0.0f);
@@ -2504,6 +2795,7 @@ void dx_end_render(rt_pass_render_t& pass)
     direct.currentPipeline = nullptr;
     direct.currentRenderModule = nullptr;
     direct.currentBindingGroup = nullptr;
+    direct.currentDepthFormat = DXGI_FORMAT_UNKNOWN;
     for (auto& binding : direct.currentBinding)
         binding = {};
     direct.pushCount = 0;
@@ -2523,7 +2815,13 @@ void dx_bind_module_render(rt_module_render_t& module)
         abort();
     }
     direct.currentRenderModule = &module;
-    direct.cmd->SetPipelineState(native->pipeline.Get());
+    auto* pipeline = dx_module_pipeline_for_depth(*native, direct.currentDepthFormat);
+    if (!pipeline)
+    {
+        fprintf(stderr, "Pipeline depth variant is not created");
+        abort();
+    }
+    direct.cmd->SetPipelineState(pipeline);
     if (native->rootSignature)
         direct.cmd->SetGraphicsRootSignature(native->rootSignature.Get());
     direct.cmd->IASetPrimitiveTopology(native->topology);
@@ -2537,6 +2835,8 @@ void dx_set_viewport(float x, float y, float width, float height, float minDepth
         abort();
     }
     D3D12_VIEWPORT viewport = {x, y, width, height, minDepth, maxDepth};
+    direct.lastViewport = viewport;
+    direct.hasViewport = true;
     direct.cmd->RSSetViewports(1, &viewport);
 }
 
@@ -2548,6 +2848,8 @@ void dx_set_scissor(int32_t x, int32_t y, int32_t width, int32_t height)
         abort();
     }
     D3D12_RECT scissor = {x, y, x + std::max(0, width), y + std::max(0, height)};
+    direct.lastScissor = scissor;
+    direct.hasScissor = true;
     direct.cmd->RSSetScissorRects(1, &scissor);
 }
 
@@ -2559,6 +2861,10 @@ void dx_set_blend_constant(float r, float g, float b, float a)
         abort();
     }
     const float factor[4] = {r, g, b, a};
+    direct.lastBlendConstant[0] = r;
+    direct.lastBlendConstant[1] = g;
+    direct.lastBlendConstant[2] = b;
+    direct.lastBlendConstant[3] = a;
     direct.cmd->OMSetBlendFactor(factor);
 }
 
@@ -2569,6 +2875,7 @@ void dx_set_stencil_reference(int32_t refer)
         fprintf(stderr, "Pipeline not begin");
         abort();
     }
+    direct.lastStencilReference = refer;
     direct.cmd->OMSetStencilRef((UINT)refer);
 }
 
@@ -2848,6 +3155,22 @@ void dx_copy_buffer(rt_buffer_copy_t source, rt_buffer_copy_t destination, size_
     if (!src || !dst || copySize == 0) return;
     if (source.offset + copySize > source.buffer.size || destination.offset + copySize > destination.buffer.size)
         return;
+    if (src->heap == D3D12_HEAP_TYPE_UPLOAD && dst->heap == D3D12_HEAP_TYPE_UPLOAD)
+    {
+        void* srcPtr = nullptr;
+        void* dstPtr = nullptr;
+        D3D12_RANGE readRange = {source.offset, source.offset + copySize};
+        D3D12_RANGE writeRange = {destination.offset, destination.offset + copySize};
+        if (SUCCEEDED(src->handle->Map(0, &readRange, &srcPtr)) && SUCCEEDED(dst->handle->Map(0, &writeRange, &dstPtr)))
+        {
+            std::memcpy((uint8_t*)dstPtr + destination.offset, (uint8_t*)srcPtr + source.offset, copySize);
+            dst->handle->Unmap(0, nullptr);
+            src->handle->Unmap(0, nullptr);
+            return;
+        }
+        if (srcPtr) src->handle->Unmap(0, nullptr);
+        if (dstPtr) dst->handle->Unmap(0, nullptr);
+    }
     dx_transition_buffer(*src, D3D12_RESOURCE_STATE_COPY_SOURCE);
     dx_transition_buffer(*dst, D3D12_RESOURCE_STATE_COPY_DEST);
     direct.cmd->CopyBufferRegion(dst->handle.Get(), destination.offset, src->handle.Get(), source.offset, copySize);
@@ -3133,9 +3456,13 @@ void dx_draw_meshlet(rt_mesh_t& mesh)
 void dx_submit()
 {
     if (!direct.cmd) return;
-    if (FAILED(direct.cmd->Close()))
+    static int submitCount = 0;
+    ++submitCount;
+    HRESULT closeResult = direct.cmd->Close();
+    if (FAILED(closeResult))
     {
-        fprintf(stderr, "DirectX: failed to close command list");
+        fprintf(stderr, "DirectX: failed to close command list (count=%d, hr=0x%08X, removed=0x%08X)\n", submitCount, (unsigned)closeResult, (unsigned)direct.device->GetDeviceRemovedReason());
+        dx_dump_debug_messages();
         abort();
     }
     ID3D12CommandList* lists[] = {direct.cmd.Get()};
@@ -3148,6 +3475,34 @@ void dx_submit()
     {
         fprintf(stderr, "DirectX: failed to reset command list");
         abort();
+    }
+    if (direct.currentPassType == RT_MODULE_RENDER && direct.currentRenderPass)
+    {
+        dx_bind_pass_attachments(*direct.currentRenderPass, false);
+        if (direct.hasViewport) direct.cmd->RSSetViewports(1, &direct.lastViewport);
+        if (direct.hasScissor) direct.cmd->RSSetScissorRects(1, &direct.lastScissor);
+        direct.cmd->OMSetBlendFactor(direct.lastBlendConstant);
+        direct.cmd->OMSetStencilRef((UINT)direct.lastStencilReference);
+        if (direct.currentRenderModule)
+        {
+            auto* native = (dx_module_native_t*)direct.currentRenderModule->native;
+            if (native && native->pipeline)
+            {
+                auto* pipeline = dx_module_pipeline_for_depth(*native, direct.currentDepthFormat);
+                if (pipeline) direct.cmd->SetPipelineState(pipeline);
+                if (native->rootSignature) direct.cmd->SetGraphicsRootSignature(native->rootSignature.Get());
+                direct.cmd->IASetPrimitiveTopology(native->topology);
+            }
+        }
+    }
+    else if (direct.currentPassType == RT_MODULE_COMPUTE && direct.currentComputeModule)
+    {
+        auto* native = (dx_module_native_t*)direct.currentComputeModule->native;
+        if (native && native->pipeline)
+        {
+            direct.cmd->SetPipelineState(native->pipeline.Get());
+            if (native->rootSignature) direct.cmd->SetComputeRootSignature(native->rootSignature.Get());
+        }
     }
 }
 
