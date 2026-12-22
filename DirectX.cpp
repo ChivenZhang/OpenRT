@@ -600,6 +600,22 @@ struct dx_staging_t
     ComPtr<ID3D12Resource> buffer;
 };
 
+// Reusable upload-heap chunks for batched staging copies; reset after the GPU fence.
+struct dx_upload_chunk_t
+{
+    ComPtr<ID3D12Resource> buffer;
+    uint8_t* mapped = nullptr;
+    size_t capacity = 0;
+    size_t cursor = 0;
+};
+
+struct dx_upload_slice_t
+{
+    ID3D12Resource* buffer = nullptr;
+    size_t offset = 0;
+    uint8_t* mapped = nullptr;
+};
+
 struct dx_native_t
 {
     uint32_t bufferID = 0, textureID = 0, textureViewID = 0, samplerID = 0, layoutID = 0, bindingID = 0, moduleID = 0;
@@ -641,6 +657,7 @@ struct dx_native_t
     uint32_t bindlessBufferCursor = 1;
     std::vector<uint32_t> bindlessBufferFree;
     std::vector<dx_staging_t> pendingStaging;
+    std::vector<dx_upload_chunk_t> uploadChunks;
     uint8_t pushData[128] = {};
     uint32_t pushCount = 0;
     D3D12_VIEWPORT lastViewport = {};
@@ -712,28 +729,55 @@ static void dx_flush_staging()
     direct.pendingStaging.clear();
 }
 
-static bool dx_create_staging(size_t size, dx_staging_t& staging, void** mapped)
+static constexpr size_t DX_UPLOAD_ALIGNMENT = 512;
+
+static bool dx_upload_alloc(size_t size, dx_upload_slice_t& slice)
 {
+    if (size == 0) return false;
+    const size_t alignedSize = (size + DX_UPLOAD_ALIGNMENT - 1) & ~(DX_UPLOAD_ALIGNMENT - 1);
+    for (auto& chunk : direct.uploadChunks)
+    {
+        const size_t offset = (chunk.cursor + DX_UPLOAD_ALIGNMENT - 1) & ~(DX_UPLOAD_ALIGNMENT - 1);
+        if (offset + alignedSize > chunk.capacity) continue;
+        chunk.cursor = offset + alignedSize;
+        slice.buffer = chunk.buffer.Get();
+        slice.offset = offset;
+        slice.mapped = chunk.mapped + offset;
+        return true;
+    }
+
+    const size_t capacity = std::max<size_t>(4ull * 1024 * 1024, alignedSize);
+    dx_upload_chunk_t chunk;
     D3D12_HEAP_PROPERTIES heap = {};
     heap.Type = D3D12_HEAP_TYPE_UPLOAD;
     D3D12_RESOURCE_DESC desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = size;
+    desc.Width = capacity;
     desc.Height = 1;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     if (FAILED(direct.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging.buffer))))
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&chunk.buffer))))
         return false;
-    if (mapped)
-    {
-        D3D12_RANGE range = {0, 0};
-        if (FAILED(staging.buffer->Map(0, &range, mapped)))
-            return false;
-    }
+    D3D12_RANGE range = {0, 0};
+    if (FAILED(chunk.buffer->Map(0, &range, reinterpret_cast<void**>(&chunk.mapped))))
+        return false;
+    chunk.capacity = capacity;
+    chunk.cursor = alignedSize;
+    direct.uploadChunks.push_back(std::move(chunk));
+    auto& added = direct.uploadChunks.back();
+    slice.buffer = added.buffer.Get();
+    slice.offset = 0;
+    slice.mapped = added.mapped;
     return true;
+}
+
+static void dx_reset_upload_chunks()
+{
+    for (auto& chunk : direct.uploadChunks)
+        chunk.cursor = 0;
 }
 
 static void dx_transition_buffer(dx_buffer_native_t& buffer, D3D12_RESOURCE_STATES dst)
@@ -1217,6 +1261,14 @@ void dx_unload_library()
     for (auto& staging : direct.pendingStaging)
         staging.buffer.Reset();
     dx_flush_staging();
+    for (auto& chunk : direct.uploadChunks)
+    {
+        if (chunk.mapped && chunk.buffer)
+            chunk.buffer->Unmap(0, nullptr);
+        chunk.mapped = nullptr;
+        chunk.buffer.Reset();
+    }
+    direct.uploadChunks.clear();
     for (auto& item : direct.modules)
     {
         item.second.pipeline.Reset();
@@ -1397,15 +1449,12 @@ rt_buffer_t dx_create_buffer(rt_buffer_info_t const& info)
         }
         else
         {
-            dx_staging_t staging = {};
-            void* ptr = nullptr;
-            if (dx_create_staging(info.size, staging, &ptr))
+            dx_upload_slice_t slice = {};
+            if (dx_upload_alloc(info.size, slice))
             {
-                std::memcpy(ptr, info.data, info.size);
-                staging.buffer->Unmap(0, nullptr);
+                std::memcpy(slice.mapped, info.data, info.size);
                 dx_transition_buffer(native, D3D12_RESOURCE_STATE_COPY_DEST);
-                direct.cmd->CopyBufferRegion(native.handle.Get(), 0, staging.buffer.Get(), 0, info.size);
-                direct.pendingStaging.push_back(std::move(staging));
+                direct.cmd->CopyBufferRegion(native.handle.Get(), 0, slice.buffer, slice.offset, info.size);
             }
         }
     }
@@ -1634,26 +1683,24 @@ rt_texture_t dx_create_texture(rt_texture_info_t const& info)
     if (info.data && native.samples == 1)
     {
         size_t bytes = (size_t)native.width * native.height * ((info.target == RT_TEXTURE_3D) ? native.depth : 1) * dx_format_bytes(native.format);
-        dx_staging_t staging = {};
-        void* ptr = nullptr;
-        if (dx_create_staging(bytes, staging, &ptr))
+        dx_upload_slice_t slice = {};
+        if (dx_upload_alloc(bytes, slice))
         {
-            std::memcpy(ptr, info.data, bytes);
-            staging.buffer->Unmap(0, nullptr);
+            std::memcpy(slice.mapped, info.data, bytes);
             dx_transition_image(native, D3D12_RESOURCE_STATE_COPY_DEST);
             D3D12_TEXTURE_COPY_LOCATION dst = {};
             dst.pResource = native.handle.Get();
             dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             D3D12_TEXTURE_COPY_LOCATION src = {};
-            src.pResource = staging.buffer.Get();
+            src.pResource = slice.buffer;
             src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src.PlacedFootprint.Offset = slice.offset;
             src.PlacedFootprint.Footprint.Format = native.format;
             src.PlacedFootprint.Footprint.Width = native.width;
             src.PlacedFootprint.Footprint.Height = native.height;
             src.PlacedFootprint.Footprint.Depth = (info.target == RT_TEXTURE_3D) ? native.depth : 1;
             src.PlacedFootprint.Footprint.RowPitch = native.width * dx_format_bytes(native.format);
             direct.cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-            direct.pendingStaging.push_back(std::move(staging));
         }
         D3D12_RESOURCE_STATES shaderState = (info.usages & RT_TEXTURE_USAGE_STORAGE_BINDING)
             ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
@@ -3203,14 +3250,11 @@ void dx_copy_buffer_data(rt_buffer_data_t source, rt_buffer_copy_t destination, 
             return;
         }
     }
-    dx_staging_t staging = {};
-    void* ptr = nullptr;
-    if (!dx_create_staging(copySize, staging, &ptr)) return;
-    std::memcpy(ptr, source.data + source.offset, copySize);
-    staging.buffer->Unmap(0, nullptr);
+    dx_upload_slice_t slice = {};
+    if (!dx_upload_alloc(copySize, slice)) return;
+    std::memcpy(slice.mapped, source.data + source.offset, copySize);
     dx_transition_buffer(*dst, D3D12_RESOURCE_STATE_COPY_DEST);
-    direct.cmd->CopyBufferRegion(dst->handle.Get(), destination.offset, staging.buffer.Get(), 0, copySize);
-    direct.pendingStaging.push_back(std::move(staging));
+    direct.cmd->CopyBufferRegion(dst->handle.Get(), destination.offset, slice.buffer, slice.offset, copySize);
 }
 
 void dx_copy_buffer_texture(rt_texture_copy_t source, rt_buffer_texel_t destination, rt_size_t copySize)
@@ -3292,22 +3336,20 @@ void dx_copy_texture_data(rt_texture_data_t source, rt_texture_copy_t destinatio
     if (!source.data || !dst || copySize.x == 0 || copySize.y == 0) return;
     uint32_t bpp = dx_format_bytes(dst->format);
     size_t bytes = source.size ? source.size : (size_t)std::max(copySize.x * bpp, 1u) * copySize.y * std::max(1u, copySize.z);
-    dx_staging_t staging = {};
-    void* ptr = nullptr;
-    if (!dx_create_staging(bytes, staging, &ptr)) return;
-    std::memcpy(ptr, source.data + source.offset, std::min(bytes, source.size ? source.size - source.offset : bytes));
-    staging.buffer->Unmap(0, nullptr);
+    dx_upload_slice_t slice = {};
+    if (!dx_upload_alloc(bytes, slice)) return;
+    std::memcpy(slice.mapped, source.data + source.offset, std::min(bytes, source.size ? source.size - source.offset : bytes));
     dx_transition_image(*dst, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
     dstLoc.pResource = dst->handle.Get();
     dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     dstLoc.SubresourceIndex = destination.mipLevel;
     D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
-    srcLoc.pResource = staging.buffer.Get();
+    srcLoc.pResource = slice.buffer;
     srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     dx_fill_placed(srcLoc.PlacedFootprint, *dst, source.bytesPerRow, copySize);
+    srcLoc.PlacedFootprint.Offset = slice.offset;
     direct.cmd->CopyTextureRegion(&dstLoc, destination.origin.x, destination.origin.y, destination.origin.z, &srcLoc, nullptr);
-    direct.pendingStaging.push_back(std::move(staging));
 }
 
 void dx_copy_texture_buffer(rt_buffer_texel_t source, rt_texture_copy_t destination, rt_size_t copySize)
@@ -3470,6 +3512,7 @@ void dx_submit()
         direct.queue->ExecuteCommandLists(1, lists);
     dx_wait_gpu();
     dx_flush_staging();
+    dx_reset_upload_chunks();
     direct.allocator->Reset();
     if (FAILED(direct.cmd->Reset(direct.allocator.Get(), nullptr)))
     {
